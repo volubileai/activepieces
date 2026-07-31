@@ -79,7 +79,8 @@ export const agentsDropdown = Property.Dropdown<string, true, typeof volubileAut
         },
         queryParams : {
           'size': pageSize,
-          'page': page.toString()
+          'page': page.toString(),
+          'fields': 'id,name'
         }
       };
 
