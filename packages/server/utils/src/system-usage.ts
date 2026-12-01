@@ -1,15 +1,20 @@
 import fs from 'fs'
 import os from 'os'
+import { resolve } from 'path'
 import { tryCatch } from '@activepieces/core-utils';
 import { MachineInformation } from '@activepieces/shared';
 import checkDiskSpace from 'check-disk-space'
+import pidusage from 'pidusage'
 import si from 'systeminformation'
 import { fileSystemUtils } from './file-system-utils'
 
 const MAX_REASONABLE_MEMORY_BYTES = 4 * 1024 ** 4 // 4 TiB
+const PROC_PATH = '/proc'
 
 let prevCpuUsage = process.cpuUsage()
 let prevTimestamp = Date.now()
+let prevNodeCpu: CpuCounters = { steal: 0, total: 0 }
+let prevCfsThrottle: CfsCounters = { throttled: 0, periods: 0 }
 
 async function readCgroupFile(path: string): Promise<string | null> {
     const { data, error } = await tryCatch(async () => {
@@ -65,6 +70,39 @@ function getConstrainedMemoryTotal(): number | null {
     return null
 }
 
+// /proc/stat is NOT namespaced — a container reads the whole node's CPU counters, including
+// `steal`: time the hypervisor ran another tenant while this VM's vCPU was runnable. That is the
+// noisy-neighbor tax on shared-CPU machine types (e.g. GCE E2), invisible to plain usage%.
+async function readNodeCpuCounters(): Promise<CpuCounters | null> {
+    const content = await readCgroupFile('/proc/stat')
+    if (!content) return null
+    const cpuLine = content.split('\n').find(line => line.startsWith('cpu '))
+    if (!cpuLine) return null
+    const fields = cpuLine.trim().split(/\s+/).slice(1).map(Number)
+    if (fields.length < 8 || fields.some(isNaN)) return null
+    return { steal: fields[7], total: fields.reduce((sum, value) => sum + value, 0) }
+}
+
+// This container's own CFS throttling: the share of enforcement periods in which it hit its CPU
+// limit and was stalled until the next period — latency the k8s limit adds in ~100ms quanta.
+async function readCfsThrottleCounters(): Promise<CfsCounters | null> {
+    for (const path of ['/sys/fs/cgroup/cpu.stat', '/sys/fs/cgroup/cpu/cpu.stat']) {
+        const periods = await readCgroupStatValue(path, 'nr_periods')
+        const throttled = await readCgroupStatValue(path, 'nr_throttled')
+        if (periods !== null && throttled !== null && periods > 0) {
+            return { throttled, periods }
+        }
+    }
+    return null
+}
+
+function counterRatioPercent({ previous, current, numeratorKey, denominatorKey }: { previous: Record<string, number>, current: Record<string, number>, numeratorKey: string, denominatorKey: string }): number | null {
+    const denominatorDelta = current[denominatorKey] - previous[denominatorKey]
+    if (denominatorDelta <= 0) return null
+    const numeratorDelta = Math.max(0, current[numeratorKey] - previous[numeratorKey])
+    return Math.min(100, (numeratorDelta / denominatorDelta) * 100)
+}
+
 async function getCgroupCpuCores(): Promise<number | null> {
     const v2Content = await readCgroupFile('/sys/fs/cgroup/cpu.max')
     if (v2Content) {
@@ -107,9 +145,9 @@ export const systemUsage = {
         }
     },
 
-    async getDiskInfo(): Promise<MachineInformation['diskInfo']> {
+    async getDiskInfo(measuredPath?: string): Promise<MachineInformation['diskInfo']> {
         const { data, error } = await tryCatch(async () => {
-            const paths = ['/', process.cwd()]
+            const paths = measuredPath === undefined ? ['/', process.cwd()] : [resolve(measuredPath)]
             for (const path of paths) {
                 const { data: disk } = await tryCatch(() => checkDiskSpace(path))
                 if (disk) {
@@ -151,44 +189,71 @@ export const systemUsage = {
         return os.availableParallelism?.() ?? os.cpus().length
     },
 
+    // CPU pressure the usage% cannot show: hypervisor steal (neighbor contention on shared-CPU
+    // nodes) and CFS throttling (own CPU limit). Undefined when the counters are unavailable
+    // (non-Linux dev machines, no cgroup limit).
+    async getCpuPressure(): Promise<CpuPressure> {
+        const [nodeCpu, cfsThrottle] = await Promise.all([readNodeCpuCounters(), readCfsThrottleCounters()])
+        let cpuStealPercentage: number | undefined
+        if (nodeCpu) {
+            cpuStealPercentage = counterRatioPercent({ previous: prevNodeCpu, current: nodeCpu, numeratorKey: 'steal', denominatorKey: 'total' }) ?? undefined
+            prevNodeCpu = nodeCpu
+        }
+        let cpuThrottledPercentage: number | undefined
+        if (cfsThrottle) {
+            cpuThrottledPercentage = counterRatioPercent({ previous: prevCfsThrottle, current: cfsThrottle, numeratorKey: 'throttled', denominatorKey: 'periods' }) ?? undefined
+            prevCfsThrottle = cfsThrottle
+        }
+        return { cpuStealPercentage, cpuThrottledPercentage }
+    },
+
     async getProcessTreeMemoryBytesByPids(pids: number[]): Promise<Map<number, number>> {
-        const result = new Map<number, number>()
         if (pids.length === 0) {
-            return result
+            return new Map()
         }
-        // si.processes() walks the whole process table — do it once for all pids, never per-pid.
-        const { data, error } = await tryCatch(() => si.processes())
-        if (error || !data) {
-            for (const pid of pids) {
-                result.set(pid, 0)
-            }
-            return result
+        const { data, error } = await tryCatch(() => readProcessTreeMemoryBytes(pids))
+        if (error) {
+            return new Map(pids.map((pid) => [pid, 0]))
         }
-        const childrenByParent = new Map<number, number[]>()
-        const rssBytesByPid = new Map<number, number>()
-        for (const proc of data.list) {
-            rssBytesByPid.set(proc.pid, proc.memRss * 1024)
-            const siblings = childrenByParent.get(proc.parentPid) ?? []
-            siblings.push(proc.pid)
-            childrenByParent.set(proc.parentPid, siblings)
-        }
-        for (const pid of pids) {
-            result.set(pid, sumProcessTreeRssBytes({ rootPid: pid, rssBytesByPid, childrenByParent }))
-        }
-        return result
+        return data
     },
 }
 
-function sumProcessTreeRssBytes({ rootPid, rssBytesByPid, childrenByParent }: { rootPid: number, rssBytesByPid: Map<number, number>, childrenByParent: Map<number, number[]> }): number {
-    let total = 0
-    const queue = [rootPid]
-    const visited = new Set<number>()
-    while (queue.length > 0) {
-        const current = queue.shift()!
-        if (visited.has(current)) continue
-        visited.add(current)
-        total += rssBytesByPid.get(current) ?? 0
-        queue.push(...(childrenByParent.get(current) ?? []))
+type CpuCounters = { steal: number, total: number }
+type CfsCounters = { throttled: number, periods: number }
+type ProcessTableEntry = { pid: number, ppid: number }
+export type CpuPressure = { cpuStealPercentage?: number, cpuThrottledPercentage?: number }
+
+async function readProcessTreeMemoryBytes(rootPids: number[]): Promise<Map<number, number>> {
+    const processTable = await readProcessTable()
+    const childrenByParent = new Map<number, number[]>()
+    for (const { ppid, pid } of processTable) {
+        const children = childrenByParent.get(ppid) ?? []
+        children.push(pid)
+        childrenByParent.set(ppid, children)
     }
-    return total
+    const processTrees = rootPids.map((rootPid) => ({ rootPid, selfAndDescendantPids: collectSelfAndDescendants({ rootPid, childrenByParent }) }))
+    const statsByPid = await pidusage([...new Set(processTrees.flatMap(({ selfAndDescendantPids }) => selfAndDescendantPids))])
+    return new Map(processTrees.map(({ rootPid, selfAndDescendantPids }) => [
+        rootPid,
+        selfAndDescendantPids.reduce((total, pid) => total + (statsByPid[pid]?.memory ?? 0), 0),
+    ]))
+}
+
+async function readProcessTable(): Promise<ProcessTableEntry[]> {
+    const procEntries = await fs.promises.readdir(PROC_PATH)
+    const rows = await Promise.all(procEntries.filter((entry) => /^\d+$/.test(entry)).map(async (entry) => {
+        const { data: stat } = await tryCatch(() => fs.promises.readFile(`${PROC_PATH}/${entry}/stat`, 'utf8'))
+        const ppid = Number(stat?.slice(stat.lastIndexOf(')') + 2).split(' ')[1])
+        return Number.isInteger(ppid) ? [{ pid: Number(entry), ppid }] : []
+    }))
+    return rows.flat()
+}
+
+function collectSelfAndDescendants({ rootPid, childrenByParent }: { rootPid: number, childrenByParent: Map<number, number[]> }): number[] {
+    const pids = [rootPid]
+    for (let i = 0; i < pids.length; i++) {
+        pids.push(...(childrenByParent.get(pids[i]) ?? []).filter((child) => !pids.includes(child)))
+    }
+    return pids
 }

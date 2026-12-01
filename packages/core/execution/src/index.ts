@@ -2,6 +2,7 @@
 // (flows, flow-run, engine operations, agents, workers). See SRE-163.
 
 export * from './lib/flows/actions/action'
+export * from './lib/flows/actions/ai-router-models'
 export * from './lib/flows/operations'
 export * from './lib/flows/operations/paste-operations'
 export * from './lib/flows/triggers/trigger'
@@ -29,7 +30,7 @@ export * from './lib/flow-run/log-serializer'
 export * from './lib/flow-run/waitpoint'
 export * from './lib/engine'
 export * from './lib/engine/rpc'
-export * from './lib/workers/chat-agent-events'
+export * from './lib/workers/agent-events'
 export * from './lib/workers/job-data'
 export * from './lib/workers/worker-contract'
 export * from './lib/workers'

@@ -1,4 +1,4 @@
-import { assertNotNullOrUndefined } from '@activepieces/core-utils'
+import { assertNotNullOrUndefined, isNil, unique } from '@activepieces/core-utils'
 import { AlertChannel, ApEdition, InvitationType, OtpType, UserIdentity, UserInvitation } from '@activepieces/shared'
 import { FastifyBaseLogger } from 'fastify'
 import { domainHelper } from '../../../helper/domain-helper'
@@ -96,6 +96,23 @@ export const emailService = (log: FastifyBaseLogger) => ({
         })
     },
 
+    async sendPlatformDeleted({ platformId, email, purgeDate }: SendPlatformDeletedArgs): Promise<void> {
+        log.info({
+            message: '[emailService#sendPlatformDeleted] sending platform deleted email',
+            platform: { id: platformId },
+        })
+        await emailSender(log).send({
+            emails: [email],
+            platformId,
+            templateData: {
+                name: 'platform-deleted',
+                vars: {
+                    purgeDate,
+                },
+            },
+        })
+    },
+
     async sendIssueCreatedNotification({
         projectId,
         projectName,
@@ -106,6 +123,7 @@ export const emailService = (log: FastifyBaseLogger) => ({
         failedStepDisplayName,
         failedStepNumber,
         failedStepMessage,
+        flowOwnerEmail,
     }: IssueCreatedArgs): Promise<void> {
         if (EDITION_IS_NOT_PAID) {
             return
@@ -119,7 +137,11 @@ export const emailService = (log: FastifyBaseLogger) => ({
         })
 
         const alerts = await alertsService(log).list({ projectId, cursor: undefined, limit: MAX_ISSUES_EMAIL_LIMT })
-        const emails = alerts.data.filter((alert) => alert.channel === AlertChannel.EMAIL).map((alert) => alert.receiver)
+        const alertEmails = alerts.data.filter((alert) => alert.channel === AlertChannel.EMAIL).map((alert) => alert.receiver)
+        const emails = unique([
+            ...alertEmails,
+            ...(isNil(flowOwnerEmail) ? [] : [flowOwnerEmail]),
+        ].map((email) => email.toLowerCase()))
 
         if (emails.length === 0) {
             return
@@ -144,7 +166,7 @@ export const emailService = (log: FastifyBaseLogger) => ({
     },
 
     async sendOtp({ platformId, userIdentity, otp, type }: SendOtpArgs): Promise<void> {
-        if (EDITION_IS_NOT_PAID) {
+        if (EDITION_IS_NOT_PAID && type !== OtpType.EMAIL_LOGIN) {
             return
         }
 
@@ -154,39 +176,14 @@ export const emailService = (log: FastifyBaseLogger) => ({
 
         log.info({
             email: userIdentity.email,
-            otp,
             identityId: userIdentity.id,
             type,
         }, 'Sending OTP email')
 
-        const frontendPath = {
-            [OtpType.EMAIL_VERIFICATION]: 'verify-email',
-            [OtpType.PASSWORD_RESET]: 'reset-password',
-        }
-
-        const setupLink = await domainHelper.getInternalUrl({
-            path: frontendPath[type] + `?otpcode=${otp}&identityId=${userIdentity.id}`,
-        })
-
-        const otpToTemplate: Record<string, EmailTemplateData> = {
-            [OtpType.EMAIL_VERIFICATION]: {
-                name: 'verify-email',
-                vars: {
-                    setupLink,
-                },
-            },
-            [OtpType.PASSWORD_RESET]: {
-                name: 'reset-password',
-                vars: {
-                    setupLink,
-                },
-            },
-        }
-
         await emailSender(log).send({
             emails: [userIdentity.email],
             platformId: platformId ?? undefined,
-            templateData: otpToTemplate[type],
+            templateData: await otpTemplateData({ type, otp, identityId: userIdentity.id }),
         })
     },
 
@@ -213,6 +210,29 @@ export const emailService = (log: FastifyBaseLogger) => ({
         })
     },
 })
+
+async function otpTemplateData({ type, otp, identityId }: OtpTemplateDataParams): Promise<EmailTemplateData> {
+    switch (type) {
+        case OtpType.EMAIL_LOGIN:
+            return { name: 'login-code', vars: { code: otp } }
+        case OtpType.EMAIL_VERIFICATION:
+            return {
+                name: 'verify-email',
+                vars: { setupLink: await otpSetupLink({ path: 'verify-email', otp, identityId }) },
+            }
+        case OtpType.PASSWORD_RESET:
+            return {
+                name: 'reset-password',
+                vars: { setupLink: await otpSetupLink({ path: 'reset-password', otp, identityId }) },
+            }
+    }
+}
+
+async function otpSetupLink({ path, otp, identityId }: OtpSetupLinkParams): Promise<string> {
+    return domainHelper.getInternalUrl({
+        path: `${path}?otpcode=${otp}&identityId=${identityId}`,
+    })
+}
 
 async function getEntityNameForInvitation(userInvitation: UserInvitation, log: FastifyBaseLogger): Promise<{ name: string, role: string }> {
     switch (userInvitation.type) {
@@ -252,6 +272,18 @@ type SendProjectMemberAddedArgs = {
     userInvitation: UserInvitation
 }
 
+type OtpTemplateDataParams = {
+    type: OtpType
+    otp: string
+    identityId: string
+}
+
+type OtpSetupLinkParams = {
+    path: string
+    otp: string
+    identityId: string
+}
+
 type SendOtpArgs = {
     type: OtpType
     platformId: string | null
@@ -262,6 +294,12 @@ type SendOtpArgs = {
 type SendScimUserWelcomeArgs = {
     email: string
     platformId: string
+}
+
+type SendPlatformDeletedArgs = {
+    platformId: string
+    email: string
+    purgeDate: string
 }
 
 type SendChatNotificationArgs = {
@@ -283,4 +321,5 @@ type IssueCreatedArgs = {
     failedStepDisplayName: string
     failedStepNumber?: number
     failedStepMessage?: string
+    flowOwnerEmail?: string
 }

@@ -1,6 +1,6 @@
 import { isNil, tryCatch } from '@activepieces/core-utils'
 import { type ApLogger, wideEvent } from '@activepieces/server-utils'
-import { AgentPieceTool, FlowActionType, flowStructureUtil, FlowVersion, FlowVersionState, LATEST_FLOW_SCHEMA_VERSION, PiecePackage, Step, WorkerToApiContract } from '@activepieces/shared'
+import { FailedStep, FlowVersion, FlowVersionState, LATEST_FLOW_SCHEMA_VERSION, PiecePackage, WorkerToApiContract } from '@activepieces/shared'
 import { CodeArtifact, SandboxSettings } from '../../types'
 import { pieceCache, PieceNotFoundError } from '../pieces/piece-cache'
 import { flowBundleStore } from './flow-bundle-store'
@@ -22,8 +22,7 @@ export const flowProvisioning = (log: ApLogger, apiClient: WorkerToApiContract, 
             log.warn({ error: String(bundleError), flow: { id: flow.id } }, 'Flow bundle fetch failed, falling back to resolve')
         }
         if (!isNil(bundle)) {
-            // tryFetch already wrote the compiled code to the Code Cache; nothing to compile or republish.
-            return { kind: 'ready', flowVersion: bundle.flowVersion, pieces: bundle.pieces, code: { kind: 'materialized' }, publishBundle: null }
+            return { kind: 'ready', flowVersion: bundle.flowVersion, pieces: bundle.pieces, codeSteps: extractCodeArtifacts(bundle.flowVersion), publishBundle: null }
         }
 
         const flowVersion = await flowCache(log, apiClient, basePath).getVersion({ flowVersionId: flow.versionId })
@@ -41,7 +40,7 @@ export const flowProvisioning = (log: ApLogger, apiClient: WorkerToApiContract, 
             if (disableError) {
                 log.error({ error: String(disableError), flow: { id: flow.id } }, 'Failed to disable flow after missing piece')
             }
-            return { kind: 'disabled' }
+            return { kind: 'disabled', failedStep: buildMissingPieceFailedStep({ flowVersion, missingPiece: error }) }
         }
 
         const shouldPublish = flowVersion.state === FlowVersionState.LOCKED && flowVersion.schemaVersion === LATEST_FLOW_SCHEMA_VERSION
@@ -49,8 +48,7 @@ export const flowProvisioning = (log: ApLogger, apiClient: WorkerToApiContract, 
             kind: 'ready',
             flowVersion,
             pieces,
-            code: { kind: 'source', steps: extractCodeArtifacts(flowVersion) },
-            // The compiled code only exists on disk after install, so the caller invokes this afterwards.
+            codeSteps: extractCodeArtifacts(flowVersion),
             publishBundle: shouldPublish ? buildPublishBundle({ log, apiClient, basePath, flowVersion, pieces, projectId: flow.projectId, platformId }) : null,
         }
     },
@@ -70,8 +68,7 @@ async function resolvePieces({ flowVersion, platformId, log, apiClient, basePath
         pieceName: step.settings.pieceName,
         pieceVersion: step.settings.pieceVersion,
     }))
-    const agentToolPieceRefs = flowStructureUtil.getAllSteps(flowVersion.trigger).flatMap(extractAgentToolPieceRefs)
-    const uniquePieceRefs = dedupePieceRefs([...stepPieceRefs, ...agentToolPieceRefs])
+    const uniquePieceRefs = dedupePieceRefs(stepPieceRefs)
     return Promise.all(uniquePieceRefs.map((ref) =>
         pieceCache(log, apiClient, basePath, getSettings).getPiece({
             pieceName: ref.pieceName,
@@ -81,26 +78,15 @@ async function resolvePieces({ flowVersion, platformId, log, apiClient, basePath
     ))
 }
 
-// Pieces used as agent tools live in a PIECE step's `agentTools` input, not as their own flow steps, so the
-// step-based scan above misses them and the engine would fail at runtime with the tool's piece uninstalled.
-function extractAgentToolPieceRefs(step: Step): PieceRef[] {
-    if (step.type !== FlowActionType.PIECE) {
-        return []
+function buildMissingPieceFailedStep({ flowVersion, missingPiece }: BuildMissingPieceFailedStepParams): FailedStep {
+    const pieceSteps = flowSteps.piece(flowVersion)
+    const stepMatch = pieceSteps.find((step) => step.settings.pieceName === missingPiece.pieceName && step.settings.pieceVersion === missingPiece.pieceVersion)
+    const step = stepMatch ?? flowVersion.trigger
+    return {
+        name: step.name,
+        displayName: step.displayName,
+        message: `The piece ${missingPiece.pieceName}@${missingPiece.pieceVersion} is not installed on this instance or has been hidden by an admin, so the flow was turned off. Install the missing piece version or update the step to an installed version, then publish and re-enable the flow.`,
     }
-    const agentTools = step.settings.input['agentTools']
-    if (!Array.isArray(agentTools)) {
-        return []
-    }
-    return agentTools.flatMap((tool: unknown) => {
-        const parsed = AgentPieceTool.safeParse(tool)
-        if (!parsed.success) {
-            return []
-        }
-        return [{
-            pieceName: parsed.data.pieceMetadata.pieceName,
-            pieceVersion: parsed.data.pieceMetadata.pieceVersion,
-        }]
-    })
 }
 
 function dedupePieceRefs(refs: PieceRef[]): PieceRef[] {
@@ -117,6 +103,7 @@ function extractCodeArtifacts(flowVersion: FlowVersion): CodeArtifact[] {
         sourceCode: step.settings.sourceCode,
         flowVersionId: flowVersion.id,
         flowVersionState: flowVersion.state,
+        useDeno: step.settings.useDeno !== false,
     }))
 }
 
@@ -149,13 +136,14 @@ type PieceRef = {
     pieceVersion: string
 }
 
-export type PublishBundle = () => Promise<void>
+type BuildMissingPieceFailedStepParams = {
+    flowVersion: FlowVersion
+    missingPiece: PieceNotFoundError
+}
 
-export type ProvisionedCode =
-    | { kind: 'materialized' }
-    | { kind: 'source', steps: CodeArtifact[] }
+export type PublishBundle = () => Promise<void>
 
 export type ResolvedFlow =
     | { kind: 'flow-not-found' }
-    | { kind: 'disabled' }
-    | { kind: 'ready', flowVersion: FlowVersion, pieces: PiecePackage[], code: ProvisionedCode, publishBundle: PublishBundle | null }
+    | { kind: 'disabled', failedStep?: FailedStep }
+    | { kind: 'ready', flowVersion: FlowVersion, pieces: PiecePackage[], codeSteps: CodeArtifact[], publishBundle: PublishBundle | null }

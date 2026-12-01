@@ -5,16 +5,19 @@ import { stripeAuth } from '../..';
 import { httpClient, HttpMethod } from '@activepieces/pieces-common';
 import { isEmpty } from '@activepieces/pieces-framework';
 
+import { customerOutputSchema } from '../output-schemas';
 export const stripeNewCustomer = createTrigger({
   auth: stripeAuth,
   name: 'new_customer',
+  classification: 'READ',
   displayName: 'New Customer',
-  description: 'Triggers when a new customer is created',
+  description: 'Fires when a customer is created.',
   aiMetadata: {
     description:
       'Fires when a new customer is created in Stripe (the customer.created event), emitting the new customer record. Use to react to customer onboarding, such as syncing them to a CRM or sending a welcome flow.',
   },
   props: {},
+  outputSchema: customerOutputSchema,
   sampleData: {
     id: 'cus_NGtyEf4hNGTj3p',
     object: 'customer',

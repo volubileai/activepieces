@@ -2,6 +2,7 @@ import { Readable } from 'stream'
 import { apId, isNil, ProjectId, tryCatch } from '@activepieces/core-utils'
 import { FileType } from '@activepieces/shared'
 import { DeleteObjectsCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3, S3ClientConfig } from '@aws-sdk/client-s3'
+import { Upload } from '@aws-sdk/lib-storage'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import contentDisposition from 'content-disposition'
@@ -28,6 +29,31 @@ export const s3Helper = (log: FastifyBaseLogger) => ({
             throw new Error('Either platformId or projectId must be provided')
         }
     },
+    async uploadStream(s3Key: string, body: Readable): Promise<number> {
+        log.info({ s3Key }, 'streaming file to s3')
+        let size = 0
+        const upload = new Upload({
+            client: getS3Client(),
+            params: {
+                Bucket: getS3BucketName(),
+                Key: s3Key,
+                Body: body,
+            },
+        })
+        upload.on('httpUploadProgress', (progress) => {
+            size = progress.loaded ?? size
+        })
+        try {
+            await upload.done()
+            log.info({ s3Key, size }, 'file streamed to s3')
+        }
+        catch (error) {
+            log.error({ s3Key, error }, 'failed to stream file to s3')
+            exceptionHandler.handle(error, log)
+            throw error
+        }
+        return size
+    },
     async uploadFile(s3Key: string, data: Buffer): Promise<string> {
         if (!Buffer.isBuffer(data)) {
             throw new Error(`Expected Buffer for S3 upload, received ${typeof data}`)
@@ -39,7 +65,7 @@ export const s3Helper = (log: FastifyBaseLogger) => ({
             await getS3Client().putObject({
                 Bucket: getS3BucketName(),
                 Key: s3Key,
-                Body: Readable.from(data),
+                Body: data,
                 ContentLength: data.length,
             })
             log.info({
@@ -113,7 +139,7 @@ export const s3Helper = (log: FastifyBaseLogger) => ({
         try {
             for (const chunk of chunks) {
                 const deleteObjects = chunk.map(Key => ({ Key }))
-                await getS3Client().send(new DeleteObjectsCommand({
+                const response = await getS3Client().send(new DeleteObjectsCommand({
                     Bucket: getS3BucketName(),
                     Delete: {
                         Objects: deleteObjects,
@@ -121,7 +147,11 @@ export const s3Helper = (log: FastifyBaseLogger) => ({
                     },
                     ChecksumAlgorithm: 'CRC32C',
                 }))
-                log.info({ count: chunk.length }, 'files deleted from s3')
+                const errors = response.Errors ?? []
+                if (errors.length > 0) {
+                    log.warn({ count: errors.length, codes: errors.map((entry) => entry.Code) }, 'some files could not be deleted from s3')
+                }
+                log.info({ count: chunk.length - errors.length }, 'files deleted from s3')
             }
         }
         catch (error) {
@@ -180,7 +210,9 @@ const getS3Client = (): S3 => {
         options.requestChecksumCalculation = 'WHEN_REQUIRED'
         options.responseChecksumValidation = 'WHEN_REQUIRED'
     }
-    if (!useIRSA) {
+    const hasNoStaticKeys = isNil(system.get(AppSystemProp.S3_ACCESS_KEY_ID)) && isNil(system.get(AppSystemProp.S3_SECRET_ACCESS_KEY))
+    const useDefaultCredentials = useIRSA || hasNoStaticKeys
+    if (!useDefaultCredentials) {
         const accessKeyId = system.getOrThrow<string>(AppSystemProp.S3_ACCESS_KEY_ID)
         const secretAccessKey = system.getOrThrow<string>(AppSystemProp.S3_SECRET_ACCESS_KEY)
         options.credentials = {

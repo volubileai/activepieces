@@ -15,7 +15,7 @@ import { connectionDiffService } from '../project-release/project-state/diff/con
 import { flowDiffService } from '../project-release/project-state/diff/flow-diff.service'
 import { folderDiffService } from '../project-release/project-state/diff/folder-diff.service'
 import { tableDiffService } from '../project-release/project-state/diff/table-diff.service'
-import { projectStateHelper } from '../project-release/project-state/project-state-helper'
+import { projectStateHelper, RepublishFlowParams } from '../project-release/project-state/project-state-helper'
 import { projectStateService } from '../project-release/project-state/project-state.service'
 
 export const projectReplaceService = {
@@ -436,9 +436,10 @@ async function runTableOp({ op, projectId, applied, failed }: RunTableOpParams):
                         projectId,
                     },
                 })
-                for (const field of op.tableState.fields) {
-                    await fieldService.createFromState({ projectId, field, tableId: table.id })
-                }
+                await fieldService.validateCount({ projectId, tableId: table.id, insertCount: op.tableState.fields.length })
+                await Promise.all(op.tableState.fields.map((field, position) =>
+                    fieldService.createFromState({ projectId, field, tableId: table.id, position }),
+                ))
                 applied.tablesCreated++
                 break
             }
@@ -449,19 +450,19 @@ async function runTableOp({ op, projectId, applied, failed }: RunTableOpParams):
                     request: { name: op.newTableState.name },
                 })
                 const fields = await fieldService.getAll({ projectId, tableId: updated.id })
-                for (const field of op.newTableState.fields) {
+                const newFieldsCount = op.newTableState.fields.filter((field) => !fields.some((f) => f.externalId === field.externalId)).length
+                await fieldService.validateCount({ projectId, tableId: updated.id, insertCount: newFieldsCount })
+                await Promise.all(op.newTableState.fields.map((field, position) => {
                     const existingField = fields.find((f) => f.externalId === field.externalId)
                     if (!isNil(existingField)) {
-                        await fieldService.update({
+                        return fieldService.update({
                             projectId,
                             id: existingField.id,
                             request: field,
                         })
                     }
-                    else {
-                        await fieldService.createFromState({ projectId, field, tableId: updated.id })
-                    }
-                }
+                    return fieldService.createFromState({ projectId, field, tableId: updated.id, position })
+                }))
                 const fieldsToDelete = fields.filter((f) =>
                     !op.newTableState.fields.some((nf) => nf.externalId === f.externalId),
                 )
@@ -515,11 +516,7 @@ async function runFlowOp({ op, projectId, log, applied, failed }: RunFlowOpParam
         switch (op.type) {
             case FlowProjectOperationType.CREATE_FLOW: {
                 const created = await projectStateHelper(log).createFlowInProject(op.flowState, projectId)
-                await projectStateHelper(log).republishFlow({
-                    flow: created,
-                    projectId,
-                    status: op.flowState.status,
-                })
+                await republishOrThrow({ flow: created, projectId, status: op.flowState.status, log })
                 applied.flowsCreated++
                 break
             }
@@ -527,11 +524,7 @@ async function runFlowOp({ op, projectId, log, applied, failed }: RunFlowOpParam
                 const updated = await projectStateHelper(log).updateFlowInProject(op.flowState, op.newFlowState, projectId)
                 // Mirror the source's published/disabled state — replace semantics are
                 // "dest equals source", unlike project-releases which keeps dest's prior status.
-                await projectStateHelper(log).republishFlow({
-                    flow: updated,
-                    projectId,
-                    status: op.newFlowState.status,
-                })
+                await republishOrThrow({ flow: updated, projectId, status: op.newFlowState.status, log })
                 applied.flowsUpdated++
                 break
             }
@@ -549,6 +542,13 @@ async function runFlowOp({ op, projectId, log, applied, failed }: RunFlowOpParam
             op: flowOpToOp(op.type),
             error: errorMessage(e),
         })
+    }
+}
+
+async function republishOrThrow({ flow, projectId, status, log }: RepublishOrThrowParams): Promise<void> {
+    const syncError = await projectStateHelper(log).republishFlow({ flow, projectId, status })
+    if (!isNil(syncError)) {
+        throw new Error(syncError.message)
     }
 }
 
@@ -598,6 +598,10 @@ function errorMessage(e: unknown): string {
         return e.message
     }
     return String(e)
+}
+
+type RepublishOrThrowParams = RepublishFlowParams & {
+    log: FastifyBaseLogger
 }
 
 type ReplaceOutcome =

@@ -3,18 +3,17 @@ import { useQuery } from '@tanstack/react-query';
 import { ColumnDef } from '@tanstack/react-table';
 import { t } from 'i18next';
 import { FileText, Pencil, Trash, Tag, Clock, Puzzle } from 'lucide-react';
-import { useState, useMemo } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useMemo } from 'react';
 import { toast } from 'sonner';
 
-import { DashboardPageHeader } from '@/app/components/dashboard-page-header';
-import LockedFeatureGuard from '@/app/components/locked-feature-guard';
-import { AnimatedIconButton } from '@/components/custom/animated-icon-button';
 import {
-  DataTable,
-  RowDataWithActions,
-  BulkAction,
-} from '@/components/custom/data-table';
+  AdminDataTable,
+  AdminPage,
+  AdminPageHeader,
+  adminPageResources,
+} from '@/app/components/admin';
+import { AnimatedIconButton } from '@/components/custom/animated-icon-button';
+import { RowDataWithActions, BulkAction } from '@/components/custom/data-table';
 import { DataTableColumnHeader } from '@/components/custom/data-table/data-table-column-header';
 import { ConfirmationDeleteDialog } from '@/components/custom/delete-dialog';
 import { FormattedDate } from '@/components/custom/formatted-date';
@@ -27,28 +26,34 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip';
 import { PieceIconList } from '@/features/pieces';
-import { templatesApi, templatesMutations } from '@/features/templates';
+import {
+  templateKeys,
+  templatesApi,
+  templatesMutations,
+} from '@/features/templates';
 import { platformHooks } from '@/hooks/platform-hooks';
+import { AdminControl, adminControl } from '@/lib/admin-control';
+
+import { sampleData } from '../../sample-data';
 
 import { CreateTemplateDialog } from './create-template-dialog';
 import { UpdateTemplateDialog } from './update-template-dialog';
 
 const PlatformTemplatesPage = () => {
   const { platform } = platformHooks.useCurrentPlatform();
-
-  const [searchParams] = useSearchParams();
-  const { data, isLoading, refetch } = useQuery({
-    queryKey: ['templates', searchParams.toString()],
+  const isSample = !platform.plan.manageTemplatesEnabled;
+  const { data, isLoading, isError, refetch } = useQuery({
+    queryKey: [...templateKeys.all, 'platform'],
     staleTime: 0,
-    meta: { showErrorDialog: true, loadSubsetOptions: {} },
-    queryFn: () => {
-      return templatesApi.list({
-        type: TemplateType.CUSTOM,
-      });
-    },
+    queryFn: () => templatesApi.list({ type: TemplateType.CUSTOM }),
   });
-
-  const [selectedRows, setSelectedRows] = useState<Template[]>([]);
+  const templatesPage = isSample ? sampleData.templatesPage() : data;
+  const newestFirst = templatesPage && {
+    ...templatesPage,
+    data: [...templatesPage.data].sort(
+      (a, b) => b.created.localeCompare(a.created) || b.id.localeCompare(a.id),
+    ),
+  };
 
   const bulkDeleteMutation = templatesMutations.useBulkDeleteTemplates({
     onSuccess: () => {
@@ -72,41 +77,15 @@ const PlatformTemplatesPage = () => {
             table.getRowModel().rows.length > 0 &&
             table.getRowModel().rows.every((row) => row.getIsSelected())
           }
-          onCheckedChange={(value) => {
-            table.toggleAllRowsSelected(!!value);
-            const allRows = table.getRowModel().rows.map((row) => row.original);
-            setSelectedRows(value ? allRows : []);
-          }}
+          onCheckedChange={(value) => table.toggleAllRowsSelected(!!value)}
         />
       ),
-      cell: ({ row }) => {
-        const isChecked = selectedRows.some(
-          (selectedRow) => selectedRow.id === row.original.id,
-        );
-
-        return (
-          <Checkbox
-            checked={isChecked}
-            onCheckedChange={(value) => {
-              let newSelectedRows = [...selectedRows];
-              if (value) {
-                const exists = newSelectedRows.some(
-                  (selectedRow) => selectedRow.id === row.original.id,
-                );
-                if (!exists) {
-                  newSelectedRows.push(row.original);
-                }
-              } else {
-                newSelectedRows = newSelectedRows.filter(
-                  (selectedRow) => selectedRow.id !== row.original.id,
-                );
-              }
-              setSelectedRows(newSelectedRows);
-              row.toggleSelected(!!value);
-            }}
-          />
-        );
-      },
+      cell: ({ row }) => (
+        <Checkbox
+          checked={row.getIsSelected()}
+          onCheckedChange={(value) => row.toggleSelected(!!value)}
+        />
+      ),
     },
     {
       accessorKey: 'name',
@@ -158,7 +137,7 @@ const PlatformTemplatesPage = () => {
     () => [
       {
         render: (
-          _selectedRows: RowDataWithActions<Template>[],
+          selectedRows: RowDataWithActions<Template>[],
           resetSelection: () => void,
         ) => (
           <div onClick={(e) => e.stopPropagation()}>
@@ -168,19 +147,20 @@ const PlatformTemplatesPage = () => {
                 'Are you sure you want to delete the selected templates?',
               )}
               entityName={t('Templates')}
+              controlId={AdminControl.TEMPLATES_DELETE_CONFIRM}
               mutationFn={async () => {
                 await bulkDeleteMutation.mutateAsync(
                   selectedRows.map((row) => row.id),
                 );
                 resetSelection();
-                setSelectedRows([]);
               }}
             >
               {selectedRows.length > 0 && (
                 <Button
+                  {...adminControl(AdminControl.TEMPLATES_DELETE_OPEN)}
                   variant="ghost"
                   size="sm"
-                  className="text-destructive hover:text-destructive"
+                  className="text-danger-11 hover:text-danger-11"
                 >
                   <Trash className="mr-1 w-4" />
                   {`${t('Delete')} (${selectedRows.length})`}
@@ -191,76 +171,73 @@ const PlatformTemplatesPage = () => {
         ),
       },
     ],
-    [selectedRows, bulkDeleteMutation],
+    [bulkDeleteMutation],
   );
 
-  const toolbarButtons = useMemo(
-    () => [
-      <CreateTemplateDialog key="new-template" onDone={() => refetch()}>
-        <AnimatedIconButton icon={PlusIcon} iconSize={16} size="sm">
-          {t('New Template')}
-        </AnimatedIconButton>
-      </CreateTemplateDialog>,
-    ],
-    [refetch],
-  );
-
-  const isEnabled = platform.plan.manageTemplatesEnabled;
   return (
-    <LockedFeatureGuard
-      featureKey="TEMPLATES"
-      locked={!isEnabled}
-      lockTitle={t('Unlock Templates')}
-      lockDescription={t(
-        'Convert the most common automations into reusable templates 1 click away from your users',
-      )}
-      lockVideoUrl="https://cdn.activepieces.com/videos/showcase/templates.mp4"
-    >
-      <div className="flex flex-col w-full">
-        <DashboardPageHeader
-          description={t(
-            'Convert the most common automations into reusable templates',
-          )}
-          title={t('Templates')}
-        />
-        <DataTable
-          emptyStateTextTitle={t('No templates found')}
-          emptyStateTextDescription={t(
-            'Create a template for your user to inspire them',
-          )}
-          emptyStateIcon={<FileText className="size-14" />}
-          columns={columnsWithCheckbox}
-          page={data}
-          hidePagination={true}
-          isLoading={isLoading}
-          bulkActions={bulkActions}
-          toolbarButtons={toolbarButtons}
-          actions={[
-            (row) => {
-              return (
-                <div className="flex items-end justify-end">
-                  <Tooltip>
-                    <TooltipTrigger>
-                      <UpdateTemplateDialog
-                        onDone={() => refetch()}
-                        template={row}
+    <AdminPage>
+      <AdminPageHeader
+        title={t('Templates')}
+        description={t(
+          'Convert the most common automations into reusable templates',
+        )}
+        resources={adminPageResources.templates}
+      >
+        <CreateTemplateDialog onDone={() => refetch()}>
+          <AnimatedIconButton
+            {...adminControl(AdminControl.TEMPLATES_NEW_OPEN)}
+            icon={PlusIcon}
+            iconSize={16}
+          >
+            {t('New Template')}
+          </AnimatedIconButton>
+        </CreateTemplateDialog>
+      </AdminPageHeader>
+      <AdminDataTable
+        emptyStateTextTitle={t('No templates found')}
+        emptyStateTextDescription={t(
+          'Create a template for your user to inspire them',
+        )}
+        emptyStateIcon={<FileText />}
+        columns={columnsWithCheckbox}
+        getRowId={(template) => template.id}
+        page={newestFirst}
+        pageInBrowser
+        hideFooterUntilNeeded
+        isLoading={isLoading}
+        isError={isError}
+        errorStateEntity={t('templates')}
+        onRetry={refetch}
+        bulkActions={bulkActions}
+        actions={[
+          (row) => {
+            return (
+              <div className="flex items-end justify-end">
+                <Tooltip>
+                  <TooltipTrigger>
+                    <UpdateTemplateDialog
+                      onDone={() => refetch()}
+                      template={row}
+                    >
+                      <Button
+                        {...adminControl(AdminControl.TEMPLATES_EDIT_OPEN)}
+                        variant="ghost"
+                        size="icon-sm"
                       >
-                        <Button variant="ghost" className="size-8 p-0">
-                          <Pencil className="size-4" />
-                        </Button>
-                      </UpdateTemplateDialog>
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">
-                      {t('Edit template')}
-                    </TooltipContent>
-                  </Tooltip>
-                </div>
-              );
-            },
-          ]}
-        />
-      </div>
-    </LockedFeatureGuard>
+                        <Pencil className="size-4" />
+                      </Button>
+                    </UpdateTemplateDialog>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    {t('Edit template')}
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+            );
+          },
+        ]}
+      />
+    </AdminPage>
   );
 };
 

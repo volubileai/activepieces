@@ -16,6 +16,7 @@ export enum WorkerMachineType {
 export enum WorkerGroupScope {
     PLATFORM = 'platform',
     PROJECT = 'project',
+    FLOW = 'flow',
 }
 
 export enum NetworkMode {
@@ -24,11 +25,36 @@ export enum NetworkMode {
 }
 
 
+export const SandboxPieceUsage = z.object({
+    pieceName: z.string(),
+    pieceVersion: z.string(),
+    memoryUsageBytes: z.number(),
+})
+
+export type SandboxPieceUsage = z.infer<typeof SandboxPieceUsage>
+
+export const SandboxHeapUsage = z.object({
+    usedBytes: z.number(),
+    limitBytes: z.number(),
+    externalBytes: z.number(),
+})
+
+export type SandboxHeapUsage = z.infer<typeof SandboxHeapUsage>
+
+export const SandboxMemoryUsage = z.object({
+    pieces: z.array(SandboxPieceUsage),
+    heap: SandboxHeapUsage,
+})
+
+export type SandboxMemoryUsage = z.infer<typeof SandboxMemoryUsage>
+
 export const SandboxInformation = z.object({
     sandboxId: z.string(),
     boxId: z.number(),
     busy: z.boolean(),
     memoryUsageBytes: z.number(),
+    sandboxPiecesUsage: z.array(SandboxPieceUsage).default([]),
+    heapUsage: SandboxHeapUsage.optional(),
 })
 
 export type SandboxInformation = z.infer<typeof SandboxInformation>
@@ -56,6 +82,7 @@ export const MachineInformation = z.object({
     totalAvailableRamInBytes: z.number(),
     totalCpuCores: z.number(),
     ip: z.string(),
+    serverPingMs: z.number().optional(),
     sandboxes: z.array(SandboxInformation).default([]),
 })
 
@@ -81,6 +108,7 @@ export const ConsumeJobRequest = z.object({
     jobId: z.string(),
     jobData: JobData,
     attempsStarted: z.number(),
+    lastAttempt: z.boolean().optional(),
     engineToken: z.string(),
     token: z.string(),
     queueName: z.string(),
@@ -114,6 +142,8 @@ export const WorkerSettingsResponse = z.object({
     ENVIRONMENT: z.string(),
     APP_WEBHOOK_SECRETS: z.string(),
     MAX_FLOW_RUN_LOG_SIZE_MB: z.number(),
+    FLOW_RUN_LOG_INPUT_TRUNCATE_THRESHOLD_KB: z.number().optional(),
+    FLOW_RUN_LOG_SLICE_THRESHOLD_KB: z.number().optional(),
     MAX_FILE_SIZE_MB: z.number(),
     SANDBOX_MEMORY_LIMIT: z.string(),
     SANDBOX_PROPAGATED_ENV_VARS: z.array(z.string()),
@@ -132,7 +162,9 @@ export const WorkerSettingsResponse = z.object({
     EDITION: z.string(),
     NETWORK_MODE: z.enum(NetworkMode),
     SSRF_ALLOW_LIST: z.array(z.string()),
+    ENFORCE_CONNECTION_PIECE_BINDING: z.boolean(),
     PAGE_ONCALL_WEBHOOK: z.string().optional(),
+    POSTHOG_PROJECT_TOKEN: z.string().nullable().optional(),
     APP_VERSION: z.string().optional(),
     PROJECT_WORKER: z.boolean().optional(),
 })

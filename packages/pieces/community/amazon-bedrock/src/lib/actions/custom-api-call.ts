@@ -70,9 +70,11 @@ async function signAwsRequest({
 export const customApiCall = createAction({
   audience: 'human',
   name: 'custom_api_call',
+  classification: 'WRITE',
   displayName: 'Custom API Call',
   description:
     'Make a custom API call to any AWS Bedrock endpoint. Requests are automatically signed with AWS Signature V4.',
+  aiMetadata: { description: 'Makes an arbitrary AWS SigV4-signed HTTP request to a chosen Bedrock endpoint - the Bedrock control plane, Bedrock Runtime, Bedrock Agent control plane, or Bedrock Agent Runtime - with your own method, path, query parameters, headers, and JSON body, optionally returning errors as output instead of failing the step. Use as an escape hatch for Bedrock operations this piece does not wrap, such as knowledge bases, guardrails, or agent invocation. Requires the service and path to match the AWS Bedrock API reference for the connected region. Idempotency depends on the call made: GET reads are safe to repeat, while model invocations and mutating writes are not.', idempotent: false },
   auth: awsBedrockCombinedAuth,
   requireAuth: true,
   props: {
@@ -146,7 +148,7 @@ export const customApiCall = createAction({
     if (isOidcAuth(authProps)) {
       creds = await getTemporaryCredentials({ auth: authProps, server: context.server });
     } else {
-      creds = { accessKeyId: authProps.accessKeyId, secretAccessKey: authProps.secretAccessKey };
+      creds = { accessKeyId: authProps.accessKeyId, secretAccessKey: authProps.secretAccessKey, sessionToken: authProps.sessionToken };
     }
 
     const baseUrl = `https://${service}.${region}.amazonaws.com`;

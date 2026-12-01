@@ -4,8 +4,8 @@ import {
   AlertCircle,
   Check,
   Circle,
-  ExternalLink,
   Loader2,
+  PanelLeft,
   Rocket,
 } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
@@ -15,11 +15,14 @@ import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { chatStoreSelectors } from '@/features/chat/lib/chat-store';
 import { useChatStoreContext } from '@/features/chat/lib/chat-store-context';
+import { MOTION } from '@/features/workspace/lib/chat-layout';
+import { chatPanelUtils } from '@/features/workspace/lib/chat-panel-open';
 import { authenticationSession } from '@/lib/authentication-session';
-import { useNewWindow } from '@/lib/navigation-utils';
+import { domUtils } from '@/lib/dom-utils';
 import { cn } from '@/lib/utils';
 
-const CARD_BASE = 'bg-[#f9f7f2] dark:bg-[#1e1b18]';
+const CARD_BASE =
+  'bg-[color-mix(in_oklab,var(--swatch-6-mark)_5%,color-mix(in_oklab,var(--panel)_75%,var(--gray-5)))]';
 
 export function FlowBuildCard({
   buildId,
@@ -48,34 +51,33 @@ export function FlowBuildCard({
 
   return (
     <motion.div
-      className={cn('relative my-2 rounded-2xl', CARD_BASE)}
+      className={cn('relative my-2 rounded-xl', CARD_BASE)}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
-      transition={{ duration: 0.3 }}
+      transition={{ duration: MOTION.base, ease: MOTION.easeOut }}
     >
       <div
         className={cn(
-          'relative z-10 rounded-t-2xl px-4 pb-3 pt-4 sm:px-5',
+          'relative z-10 rounded-t-xl px-4 pb-3 pt-4 @chat-sm/chat:px-5',
           !isDone && !isFailed && 'sticky top-0',
           CARD_BASE,
         )}
       >
         <BuildDoodle iconName={iconName} />
-        <h2 className="pr-28 text-2xl font-extrabold leading-[1.1] tracking-tight text-foreground sm:pr-40 sm:text-[28px]">
+        <h2 className="pr-28 text-2xl font-semibold leading-tight tracking-tight text-gray-12 @chat-sm/chat:pr-40 @chat-sm/chat:text-3xl">
           {tagline}
         </h2>
         <Progress
           value={percentage}
           className="mt-3 h-2"
           indicatorClassName={cn(
-            'transition-all duration-500 ease-out',
-            isDone && 'bg-emerald-500',
-            isFailed && 'bg-amber-500',
+            'transition-[translate,transform,background-color] duration-(--dur-move) ease-(--ease-ap-out) motion-reduce:transition-none',
+            isDone && 'bg-success-9',
           )}
         />
       </div>
 
-      <div className="px-4 pb-4 pt-1 sm:px-5">
+      <div className="px-4 pb-4 pt-1 @chat-sm/chat:px-5">
         <ul className="space-y-2.5">
           {build.steps.map((step) => (
             <BuildStepRow key={step.id} step={step} />
@@ -84,7 +86,7 @@ export function FlowBuildCard({
       </div>
 
       {(activity || hasActions) && (
-        <div className="mx-5 space-y-3 border-t border-foreground/[0.07] pb-5 pt-4">
+        <div className="mx-5 space-y-3 border-t border-gray-6 pb-5 pt-4">
           {activity && <div className="min-w-0">{activity}</div>}
 
           {isDone && build.flowId && projectId && (
@@ -92,7 +94,7 @@ export function FlowBuildCard({
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-8 gap-1.5 rounded-lg border border-foreground/15 bg-foreground/[0.04] px-3 text-xs font-medium text-foreground shadow-none transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
+                className="gap-1.5 border border-gray-6 bg-transparent text-xs font-medium text-gray-12 shadow-none transition-colors duration-(--dur-micro) ease-[ease] hover:bg-gray-5 hover:text-gray-12"
                 onClick={() =>
                   onSendPrompt?.(
                     t('Publish and enable the automation so it runs live'),
@@ -122,16 +124,28 @@ function OpenInBuilderButton({
   projectId: string;
   flowId: string;
 }) {
-  const openNewWindow = useNewWindow();
+  const route = `/projects/${projectId}/flows/${flowId}`;
   return (
     <Button
+      asChild
       size="sm"
       variant="ghost"
-      className="h-8 gap-1.5 rounded-lg px-3 text-xs font-medium text-muted-foreground shadow-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground"
-      onClick={() => openNewWindow(`/projects/${projectId}/flows/${flowId}`)}
+      className="gap-1.5 text-xs font-medium text-gray-11 shadow-none transition-colors duration-(--dur-micro) ease-[ease] hover:bg-gray-4 hover:text-gray-12"
     >
-      <ExternalLink className="h-3.5 w-3.5" />
-      {t('Open in builder')}
+      <a
+        href={route}
+        onClick={(event) => {
+          if (!domUtils.isPlainLeftClick(event)) return;
+          if (
+            chatPanelUtils.openBeside({ route, push: true, name: t('Flow') })
+          ) {
+            event.preventDefault();
+          }
+        }}
+      >
+        <PanelLeft className="h-3.5 w-3.5" />
+        {t('Open in builder')}
+      </a>
     </Button>
   );
 }
@@ -143,10 +157,10 @@ function BuildStepRow({ step }: { step: BuildPlanStep }) {
       <span
         className={cn(
           'truncate',
-          step.status === 'done' && 'text-foreground',
-          step.status === 'pending' && 'text-muted-foreground',
-          step.status === 'in_progress' && 'font-medium text-foreground',
-          step.status === 'failed' && 'text-amber-600 dark:text-amber-400',
+          step.status === 'done' && 'text-gray-12',
+          step.status === 'pending' && 'text-gray-11',
+          (step.status === 'in_progress' || step.status === 'failed') &&
+            'font-medium text-gray-12',
         )}
       >
         {step.label}
@@ -158,20 +172,18 @@ function BuildStepRow({ step }: { step: BuildPlanStep }) {
 function BuildStepIcon({ status }: { status: BuildPlanStep['status'] }) {
   switch (status) {
     case 'done':
-      return <Check className="h-[18px] w-[18px] shrink-0 text-emerald-500" />;
+      return <Check className="h-[18px] w-[18px] shrink-0 text-success-11" />;
     case 'in_progress':
       return (
-        <Loader2 className="h-[18px] w-[18px] shrink-0 animate-spin text-primary" />
+        <Loader2 className="h-[18px] w-[18px] shrink-0 animate-spin text-accent-11" />
       );
     case 'failed':
       return (
-        <AlertCircle className="h-[18px] w-[18px] shrink-0 text-amber-500" />
+        <AlertCircle className="h-[18px] w-[18px] shrink-0 text-warning-11" />
       );
     case 'pending':
     default:
-      return (
-        <Circle className="h-[18px] w-[18px] shrink-0 text-muted-foreground/40" />
-      );
+      return <Circle className="h-[18px] w-[18px] shrink-0 text-gray-9" />;
   }
 }
 
@@ -343,7 +355,7 @@ function BuildDoodle({ iconName }: { iconName: string }) {
 
   return (
     <div
-      className="absolute right-4 top-0 z-20 size-[80px] -rotate-12 sm:right-10 sm:size-[104px]"
+      className="absolute right-4 top-0 z-20 size-[80px] -rotate-12 @chat-sm/chat:right-10 @chat-sm/chat:size-[104px]"
       aria-hidden="true"
     >
       <svg viewBox="0 0 100 100" fill="none" className="h-full w-full">

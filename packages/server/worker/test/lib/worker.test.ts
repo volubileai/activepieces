@@ -24,32 +24,45 @@ vi.mock('../../src/lib/execute/job-registry', () => ({
 
 // APP_VERSION must match the worker's own AP_VERSION (apVersionUtil.getCurrentRelease, read from the
 // same cwd package.json) or the worker↔app version gate fail-closes and pauses polling forever.
+// These are plain functions, not vi.fn().mockReturnValue(...) — afterEach calls vi.restoreAllMocks(),
+// which strips a mock's return value and would make getSettings() return undefined from the second
+// test onward, crashing every poll loop before it reaches poll().
 vi.mock('../../src/lib/config/worker-settings', async () => {
     const { apVersionUtil } = await vi.importActual<typeof import('@activepieces/server-utils')>('@activepieces/server-utils')
-    const appVersion = apVersionUtil.getCurrentRelease()
+    const settings = { PUBLIC_URL: 'http://localhost:3000', APP_VERSION: apVersionUtil.getCurrentRelease() }
     return {
         workerSettings: {
-            set: vi.fn(),
-            waitForSettings: vi.fn().mockResolvedValue({ PUBLIC_URL: 'http://localhost:3000', APP_VERSION: appVersion }),
-            getSettings: vi.fn().mockReturnValue({ PUBLIC_URL: 'http://localhost:3000', APP_VERSION: appVersion }),
+            set: () => undefined,
+            waitForSettings: () => Promise.resolve(settings),
+            getSettings: () => settings,
         },
     }
 })
 
-vi.mock('../../src/lib/config/logger', () => ({
-    logger: {
-        info: vi.fn(),
-        warn: vi.fn(),
-        error: vi.fn(),
-        debug: vi.fn(),
-        child: vi.fn().mockReturnValue({
-            info: vi.fn(),
-            warn: vi.fn(),
-            error: vi.fn(),
-            debug: vi.fn(),
-        }),
-    },
-}))
+const testDrain = vi.hoisted(() => {
+    const state: { drainMs?: number } = {}
+    return state
+})
+
+vi.mock('../../src/lib/config/shutdown-budget', async (importOriginal) => {
+    const { shutdownBudget } = await importOriginal<typeof import('../../src/lib/config/shutdown-budget')>()
+    return {
+        shutdownBudget: {
+            ...shutdownBudget,
+            drainMs: (input: { flowTimeoutMs: number }) => testDrain.drainMs ?? shutdownBudget.drainMs(input),
+        },
+    }
+})
+
+vi.mock('../../src/lib/config/logger', () => {
+    const noopLogger = {
+        info: () => undefined,
+        warn: () => undefined,
+        error: () => undefined,
+        debug: () => undefined,
+    }
+    return { logger: { ...noopLogger, child: () => noopLogger } }
+})
 
 type StubRuntime = {
     execute: ReturnType<typeof vi.fn>
@@ -61,6 +74,9 @@ type StubRuntime = {
 const createdRuntimes: StubRuntime[] = []
 
 vi.mock('@activepieces/sandbox', () => ({
+    codeCacheEviction: { sweep: vi.fn().mockResolvedValue(undefined) },
+    CODE_CACHE_FIRST_SWEEP_DELAY_MS: 60_000,
+    CODE_CACHE_SWEEP_INTERVAL_MS: 1_800_000,
     createResolver: vi.fn(() => ({})),
     createSandboxRuntime: vi.fn(() => {
         const rt: StubRuntime = {
@@ -74,7 +90,7 @@ vi.mock('@activepieces/sandbox', () => ({
     }),
 }))
 
-import { worker } from '../../src/lib/worker'
+import { findStalledLoopIndex, worker } from '../../src/lib/worker'
 
 function buildExtractPieceJob(): ExecuteExtractPieceMetadataJobData {
     return {
@@ -112,7 +128,10 @@ describe('worker integration', () => {
     let port: number
 
     beforeEach(async () => {
-        httpServer = createServer()
+        httpServer = createServer((_req, res) => {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end('{}')
+        })
         ioServer = new IOServer(httpServer, { transports: ['websocket'], path: '/api/socket.io' })
         await new Promise<void>((resolve) => {
             httpServer.listen(0, () => {
@@ -132,6 +151,7 @@ describe('worker integration', () => {
     afterEach(async () => {
         await worker.stop()
         mockGetHandler.mockReset()
+        vi.restoreAllMocks()
         delete process.env.AP_WORKER_CONCURRENCY
         await new Promise<void>((resolve) => {
             ioServer.close(() => resolve())
@@ -145,67 +165,52 @@ describe('worker integration', () => {
         let pollIndex = 0
 
         return new Promise((resolve) => {
-            ioServer.on('connection', (serverSocket) => {
-                // Handle the FETCH_WORKER_SETTINGS event that the worker emits on connect
-                serverSocket.on(WebsocketServerEvent.FETCH_WORKER_SETTINGS, (...args: unknown[]) => {
-                    const callback = args[args.length - 1]
-                    if (typeof callback === 'function') {
-                        callback({
-                            PUBLIC_URL: 'http://localhost:3000',
-                            ENVIRONMENT: 'test',
-                            EXECUTION_MODE: 'SANDBOX_CODE_AND_PROCESS',
-                            TRIGGER_TIMEOUT_SECONDS: 60,
-                            TRIGGER_HOOKS_TIMEOUT_SECONDS: 60,
-                            PAUSED_FLOW_TIMEOUT_DAYS: 30,
-                            FLOW_TIMEOUT_SECONDS: 600,
-                            LOG_LEVEL: 'info',
-                            LOG_PRETTY: 'false',
-                            APP_WEBHOOK_SECRETS: '{}',
-                            MAX_FLOW_RUN_LOG_SIZE_MB: 10,
-                            MAX_FILE_SIZE_MB: 10,
-                            SANDBOX_MEMORY_LIMIT: '1024',
-                            SANDBOX_PROPAGATED_ENV_VARS: [],
-                            DEV_PIECES: [],
-                            OTEL_ENABLED: false,
-                            FILE_STORAGE_LOCATION: '/tmp',
-                            S3_USE_SIGNED_URLS: 'false',
-                            EVENT_DESTINATION_TIMEOUT_SECONDS: 30,
-                            EDITION: 'community',
-                        })
+            registerRpcServer({
+                poll: vi.fn(async () => {
+                    const response = pollIndex < pollResponses.length ? pollResponses[pollIndex] : null
+                    pollIndex++
+                    if (pollIndex >= pollResponses.length) {
+                        setTimeout(() => resolve({ completeJobCalls }), 200)
                     }
-                })
-
-                const handlers: WorkerToApiContract = {
-                    poll: vi.fn(async () => {
-                        const response = pollIndex < pollResponses.length ? pollResponses[pollIndex] : null
-                        pollIndex++
-                        if (pollIndex >= pollResponses.length) {
-                            setTimeout(() => resolve({ completeJobCalls }), 200)
-                        }
-                        return response
-                    }),
-                    completeJob: vi.fn(async (input) => {
-                        completeJobCalls.push(input)
-                    }),
-                    updateRunProgress: vi.fn(),
-                    uploadRunLog: vi.fn(),
-                    sendFlowResponse: vi.fn(),
-                    updateStepProgress: vi.fn(),
-                    submitPayloads: vi.fn(),
-                    savePayloads: vi.fn(),
-                    getFlowVersion: vi.fn(),
-                    getPiece: vi.fn(),
-                    getPieceArchive: vi.fn(),
-                    extendLock: vi.fn(),
-                    recordTriggerRun: vi.fn(),
-                    disableFlow: vi.fn(),
-                }
-                createRpcServer<WorkerToApiContract>(serverSocket, handlers)
+                    return response
+                }),
+                completeJob: vi.fn(async (input) => {
+                    completeJobCalls.push(input)
+                }),
             })
             worker.start({
                 apiUrl: `http://127.0.0.1:${port}/api/`,
                 socketUrl: { url: `http://127.0.0.1:${port}`, path: '/api/socket.io' },
                 workerToken: 'test-token',
+            })
+        })
+    }
+
+    function registerRpcServer(overrides: Partial<WorkerToApiContract>): void {
+        ioServer.on('connection', (serverSocket) => {
+            serverSocket.on(WebsocketServerEvent.FETCH_WORKER_SETTINGS, (...args: unknown[]) => {
+                const callback = args[args.length - 1]
+                if (typeof callback === 'function') {
+                    callback(WORKER_SETTINGS)
+                }
+            })
+            createRpcServer<WorkerToApiContract>(serverSocket, {
+                poll: vi.fn(async () => null),
+                completeJob: vi.fn(),
+                updateRunProgress: vi.fn(),
+                uploadRunLog: vi.fn(),
+                sendFlowResponse: vi.fn(),
+                updateStepProgress: vi.fn(),
+                submitPayloads: vi.fn(),
+                savePayloads: vi.fn(),
+                getFlowVersion: vi.fn(),
+                getPiece: vi.fn(),
+                getPieceArchive: vi.fn(),
+                extendLock: vi.fn(),
+                beginShutdown: vi.fn(),
+                recordTriggerRun: vi.fn(),
+                disableFlow: vi.fn(),
+                ...overrides,
             })
         })
     }
@@ -227,6 +232,33 @@ describe('worker integration', () => {
         expect(completeJobCalls[0].status).toBe(EngineResponseStatus.OK)
         expect(mockGetHandler).toHaveBeenCalledWith(WorkerJobType.EXECUTE_EXTRACT_PIECE_INFORMATION)
     }, 15_000)
+
+    it('keeps polling when the server-ping probe never settles', async () => {
+        const realFetch = globalThis.fetch
+        let healthProbes = 0
+        vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+            const url = typeof input === 'string' ? input : input.toString()
+            if (!url.endsWith('/v1/health')) {
+                return realFetch(input, init)
+            }
+            healthProbes++
+            return healthProbes <= 2
+                ? Promise.resolve(new Response('{}', { status: 200 }))
+                : new Promise(() => {})
+        })
+
+        mockGetHandler.mockReturnValue({
+            jobType: WorkerJobType.EXECUTE_EXTRACT_PIECE_INFORMATION,
+            execute: vi.fn().mockResolvedValue({ kind: JobResultKind.FIRE_AND_FORGET, status: EngineResponseStatus.OK }),
+        })
+
+        const job = buildConsumeJobRequest({ jobId: 'job-hung-ping' })
+        const { completeJobCalls } = await connectWorkerWithPoll([job, null])
+
+        expect(completeJobCalls.length).toBe(1)
+        expect(completeJobCalls[0].jobId).toBe('job-hung-ping')
+        expect(healthProbes).toBeGreaterThan(2)
+    }, 45_000)
 
     it('reports error when job execution fails', async () => {
         mockGetHandler.mockReturnValue({
@@ -504,44 +536,140 @@ describe('worker integration', () => {
         }, 15_000)
     })
 
-    describe('runtime lifecycle on reconnect', () => {
-        async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
-            const start = Date.now()
-            while (!predicate()) {
-                if (Date.now() - start > timeoutMs) {
-                    throw new Error('waitFor timed out')
-                }
-                await new Promise<void>((resolve) => setTimeout(resolve, 20))
-            }
+    describe('graceful stop', () => {
+        let stoppingWorker: typeof worker
+
+        beforeEach(async () => {
+            vi.resetModules()
+            stoppingWorker = (await import('../../src/lib/worker')).worker
+        })
+
+        afterEach(async () => {
+            await stoppingWorker.stop()
+            testDrain.drainMs = undefined
+        })
+
+        type StopHarness = {
+            events: string[]
+            serverSockets: Socket[]
+            pollCount: () => number
+            finishJob: () => void
         }
 
+        function startWorkerWithOneRunningJob(beginShutdown: () => Promise<void>): Promise<StopHarness> {
+            const events: string[] = []
+            const serverSockets: Socket[] = []
+            let polls = 0
+            let finishJob: () => void = () => undefined
+            return new Promise((resolve) => {
+                mockGetHandler.mockReturnValue({
+                    jobType: WorkerJobType.EXECUTE_EXTRACT_PIECE_INFORMATION,
+                    execute: vi.fn(() => new Promise((done) => {
+                        events.push('job started')
+                        finishJob = () => done({ kind: JobResultKind.FIRE_AND_FORGET, status: EngineResponseStatus.OK })
+                        resolve({ events, serverSockets, pollCount: () => polls, finishJob: () => finishJob() })
+                    })),
+                })
+                ioServer.on('connection', (serverSocket) => {
+                    serverSockets.push(serverSocket)
+                })
+                registerRpcServer({
+                    poll: vi.fn(() => {
+                        polls++
+                        return polls === 1 ? Promise.resolve(buildConsumeJobRequest()) : new Promise(() => {})
+                    }),
+                    completeJob: vi.fn(async () => {
+                        events.push('job completed')
+                    }),
+                    beginShutdown: vi.fn(async () => {
+                        events.push('beginShutdown received')
+                        await beginShutdown()
+                        events.push('beginShutdown confirmed')
+                    }),
+                })
+                stoppingWorker.start({
+                    apiUrl: `http://127.0.0.1:${port}/api/`,
+                    socketUrl: { url: `http://127.0.0.1:${port}`, path: '/api/socket.io' },
+                    workerToken: 'test-token',
+                })
+            })
+        }
+
+        it('tells the app it is stopping, then waits for the running job to finish and report', async () => {
+            const harness = await startWorkerWithOneRunningJob(async () => undefined)
+
+            let stopped = false
+            const stopping = stoppingWorker.stop().then(() => {
+                stopped = true
+            })
+            await waitFor(() => harness.events.includes('beginShutdown confirmed'))
+            await sleepMs(500)
+            expect(stopped).toBe(false)
+
+            harness.finishJob()
+            await stopping
+
+            expect(harness.events).toEqual(['job started', 'beginShutdown received', 'beginShutdown confirmed', 'job completed'])
+            expect(createdRuntimes[0].shutdown).toHaveBeenCalledTimes(1)
+        }, 15_000)
+
+        it('counts the drain from the app confirming, not from stop(): a 1 s confirm + 1.5 s drain covers a job ending 2 s in', async () => {
+            testDrain.drainMs = 1_500
+            const harness = await startWorkerWithOneRunningJob(() => sleepMs(1_000))
+
+            const stopping = stoppingWorker.stop()
+            setTimeout(() => harness.finishJob(), 2_000)
+            await stopping
+
+            expect(harness.events).toContain('job completed')
+        }, 15_000)
+
+        it('stops waiting for the running job when the drain runs out', async () => {
+            testDrain.drainMs = 500
+            const harness = await startWorkerWithOneRunningJob(async () => undefined)
+
+            const startedAt = Date.now()
+            await stoppingWorker.stop()
+
+            expect(Date.now() - startedAt).toBeLessThan(3_000)
+            expect(harness.events).not.toContain('job completed')
+            harness.finishJob()
+        }, 15_000)
+
+        it('drains even when the app never confirms, after waiting at most 5 s for it', async () => {
+            testDrain.drainMs = 500
+            await startWorkerWithOneRunningJob(() => new Promise(() => {}))
+
+            const startedAt = Date.now()
+            await stoppingWorker.stop()
+
+            const elapsedMs = Date.now() - startedAt
+            expect(elapsedMs).toBeGreaterThanOrEqual(5_000)
+            expect(elapsedMs).toBeLessThan(7_500)
+        }, 15_000)
+
+        it('does not poll again when the socket reconnects during the drain', async () => {
+            const harness = await startWorkerWithOneRunningJob(async () => undefined)
+
+            const stopping = stoppingWorker.stop()
+            await waitFor(() => harness.events.includes('beginShutdown confirmed'))
+            harness.serverSockets[0].disconnect(true)
+            await waitFor(() => harness.serverSockets.length === 2)
+            await sleepMs(500)
+
+            expect(harness.pollCount()).toBe(1)
+            harness.finishJob()
+            await stopping
+        }, 15_000)
+    })
+
+    describe('runtime lifecycle on reconnect', () => {
         function acceptConnections(serverSockets: Socket[]): void {
             ioServer.on('connection', (serverSocket) => {
                 serverSocket.on(WebsocketServerEvent.FETCH_WORKER_SETTINGS, (...args: unknown[]) => {
                     const callback = args[args.length - 1]
                     if (typeof callback === 'function') {
-                        callback({
-                            PUBLIC_URL: 'http://localhost:3000',
-                            ENVIRONMENT: 'test',
-                            EXECUTION_MODE: 'SANDBOX_CODE_AND_PROCESS',
-                            TRIGGER_TIMEOUT_SECONDS: 60,
-                            TRIGGER_HOOKS_TIMEOUT_SECONDS: 60,
-                            PAUSED_FLOW_TIMEOUT_DAYS: 30,
-                            FLOW_TIMEOUT_SECONDS: 600,
-                            LOG_LEVEL: 'info',
-                            LOG_PRETTY: 'false',
-                            APP_WEBHOOK_SECRETS: '{}',
-                            MAX_FLOW_RUN_LOG_SIZE_MB: 10,
-                            MAX_FILE_SIZE_MB: 10,
-                            SANDBOX_MEMORY_LIMIT: '1024',
-                            SANDBOX_PROPAGATED_ENV_VARS: [],
-                            DEV_PIECES: [],
-                            OTEL_ENABLED: false,
-                            FILE_STORAGE_LOCATION: '/tmp',
-                            S3_USE_SIGNED_URLS: 'false',
-                            EVENT_DESTINATION_TIMEOUT_SECONDS: 30,
-                            EDITION: 'community',
-                        })
+                        callback(WORKER_SETTINGS)
                     }
                 })
                 // Park the worker idle: never ack poll so it neither hot-loops nor consumes jobs.
@@ -558,6 +686,7 @@ describe('worker integration', () => {
                     getPiece: vi.fn(),
                     getPieceArchive: vi.fn(),
                     extendLock: vi.fn(),
+                    beginShutdown: vi.fn(),
                     disableFlow: vi.fn(),
                 } as unknown as WorkerToApiContract)
                 serverSockets.push(serverSocket)
@@ -586,6 +715,53 @@ describe('worker integration', () => {
         }, 15_000)
     })
 
+    describe('poll loop of a dropped connection', () => {
+        it('does not poll for a job once its connection was replaced', async () => {
+            const realFetch = globalThis.fetch
+            let releaseHeldProbe: () => void = () => undefined
+            let firstPollLoopProbeHeld = false
+            vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+                const url = typeof input === 'string' ? input : input.toString()
+                if (!url.endsWith('/v1/health')) {
+                    return realFetch(input, init)
+                }
+                const isFirstPollLoopProbe = createdRuntimes.length === 1 && !firstPollLoopProbeHeld
+                if (!isFirstPollLoopProbe) {
+                    return Promise.resolve(new Response('{}', { status: 200 }))
+                }
+                firstPollLoopProbeHeld = true
+                return new Promise((resolve) => {
+                    releaseHeldProbe = () => resolve(new Response('{}', { status: 200 }))
+                })
+            })
+
+            const serverSockets: Socket[] = []
+            ioServer.on('connection', (serverSocket) => serverSockets.push(serverSocket))
+            let pollCount = 0
+            registerRpcServer({
+                poll: vi.fn(() => {
+                    pollCount++
+                    return new Promise<null>(() => undefined)
+                }),
+            })
+
+            worker.start({
+                apiUrl: `http://127.0.0.1:${port}/api/`,
+                socketUrl: { url: `http://127.0.0.1:${port}`, path: '/api/socket.io' },
+                workerToken: 'test-token',
+            })
+
+            await waitFor(() => firstPollLoopProbeHeld)
+            serverSockets[0].disconnect(true)
+            await waitFor(() => createdRuntimes.length === 2 && pollCount === 1)
+
+            releaseHeldProbe()
+            await new Promise<void>((resolve) => setTimeout(resolve, 500))
+
+            expect(pollCount).toBe(1)
+        }, 15_000)
+    })
+
     describe('health endpoint', () => {
         let healthPort: number
 
@@ -599,6 +775,7 @@ describe('worker integration', () => {
         })
 
         async function startWithHealthServer(): Promise<void> {
+            registerRpcServer({})
             worker.start({
                 apiUrl: `http://127.0.0.1:${port}/api/`,
                 socketUrl: { url: `http://127.0.0.1:${port}`, path: '/api/socket.io' },
@@ -623,29 +800,120 @@ describe('worker integration', () => {
             const res = await fetch(`http://127.0.0.1:${healthPort}/v1/health`)
             expect(res.status).toBe(200)
             expect(await res.json()).toEqual({ status: 'ok' })
-        }, 5_000)
+        }, 15_000)
 
         it('responds 200 with status ok on /worker/health', async () => {
             await startWithHealthServer()
             const res = await fetch(`http://127.0.0.1:${healthPort}/worker/health`)
             expect(res.status).toBe(200)
             expect(await res.json()).toEqual({ status: 'ok' })
-        }, 5_000)
+        }, 15_000)
 
         it('responds 200 with status ok on /api/v1/health', async () => {
             await startWithHealthServer()
             const res = await fetch(`http://127.0.0.1:${healthPort}/api/v1/health`)
             expect(res.status).toBe(200)
             expect(await res.json()).toEqual({ status: 'ok' })
-        }, 5_000)
+        }, 15_000)
 
         it('responds 404 on unknown paths', async () => {
             await startWithHealthServer()
             const res = await fetch(`http://127.0.0.1:${healthPort}/unknown`)
             expect(res.status).toBe(404)
-        }, 5_000)
+        }, 15_000)
+
+        it('closes the health server when the socket disconnects', async () => {
+            await startWithHealthServer()
+            await new Promise<void>((resolve) => ioServer.close(() => resolve()))
+            for (let i = 0; i < 50; i++) {
+                try {
+                    const res = await fetch(`http://127.0.0.1:${healthPort}/v1/health`)
+                    void res.body?.cancel()
+                }
+                catch {
+                    return
+                }
+                await new Promise<void>((resolve) => setTimeout(resolve, 100))
+            }
+            throw new Error('Health server still reachable after disconnect')
+        }, 15_000)
     })
 })
+
+describe('findStalledLoopIndex', () => {
+    const NOW = 1_000_000
+    const TIMEOUT_MS = 180_000
+
+    it('flags a wedged loop even while a sibling keeps iterating', () => {
+        const index = findStalledLoopIndex({
+            loops: [
+                { iteratedAt: NOW, busy: false },
+                { iteratedAt: NOW - TIMEOUT_MS - 1, busy: false },
+            ],
+            now: NOW,
+            timeoutMs: TIMEOUT_MS,
+        })
+
+        expect(index).toBe(1)
+    })
+
+    it('flags a wedged loop even while a sibling is executing a job', () => {
+        const index = findStalledLoopIndex({
+            loops: [
+                { iteratedAt: NOW - TIMEOUT_MS - 1, busy: true },
+                { iteratedAt: NOW - TIMEOUT_MS - 1, busy: false },
+            ],
+            now: NOW,
+            timeoutMs: TIMEOUT_MS,
+        })
+
+        expect(index).toBe(1)
+    })
+
+    it('reports nothing while every loop is executing a job', () => {
+        const index = findStalledLoopIndex({
+            loops: [
+                { iteratedAt: NOW - TIMEOUT_MS - 1, busy: true },
+                { iteratedAt: NOW - TIMEOUT_MS - 1, busy: true },
+            ],
+            now: NOW,
+            timeoutMs: TIMEOUT_MS,
+        })
+
+        expect(index).toBe(-1)
+    })
+
+    it('reports nothing while every loop is iterating', () => {
+        const index = findStalledLoopIndex({
+            loops: [
+                { iteratedAt: NOW, busy: false },
+                { iteratedAt: NOW - TIMEOUT_MS, busy: false },
+            ],
+            now: NOW,
+            timeoutMs: TIMEOUT_MS,
+        })
+
+        expect(index).toBe(-1)
+    })
+
+    it('reports nothing before any loop has registered', () => {
+        expect(findStalledLoopIndex({ loops: [], now: NOW, timeoutMs: TIMEOUT_MS })).toBe(-1)
+    })
+})
+
+function sleepMs(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+    for (let i = 0; i < WAIT_ATTEMPTS; i++) {
+        if (predicate()) {
+            return
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
+    }
+    throw new Error('waitFor timed out')
+}
 
 function getFreePort(): Promise<number> {
     return new Promise((resolve) => {
@@ -655,6 +923,33 @@ function getFreePort(): Promise<number> {
             srv.close(() => resolve(port))
         })
     })
+}
+
+const POLL_INTERVAL_MS = 20
+
+const WAIT_ATTEMPTS = 250
+
+const WORKER_SETTINGS = {
+    PUBLIC_URL: 'http://localhost:3000',
+    ENVIRONMENT: 'test',
+    EXECUTION_MODE: 'SANDBOX_CODE_AND_PROCESS',
+    TRIGGER_TIMEOUT_SECONDS: 60,
+    TRIGGER_HOOKS_TIMEOUT_SECONDS: 60,
+    PAUSED_FLOW_TIMEOUT_DAYS: 30,
+    FLOW_TIMEOUT_SECONDS: 600,
+    LOG_LEVEL: 'info',
+    LOG_PRETTY: 'false',
+    APP_WEBHOOK_SECRETS: '{}',
+    MAX_FLOW_RUN_LOG_SIZE_MB: 10,
+    MAX_FILE_SIZE_MB: 10,
+    SANDBOX_MEMORY_LIMIT: '1024',
+    SANDBOX_PROPAGATED_ENV_VARS: [],
+    DEV_PIECES: [],
+    OTEL_ENABLED: false,
+    FILE_STORAGE_LOCATION: '/tmp',
+    S3_USE_SIGNED_URLS: 'false',
+    EVENT_DESTINATION_TIMEOUT_SECONDS: 30,
+    EDITION: 'community',
 }
 
 type CompleteJobCall = {

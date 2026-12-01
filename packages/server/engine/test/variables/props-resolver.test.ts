@@ -1,10 +1,12 @@
 import { formulaEvaluator } from '@activepieces/core-formula'
+import { deno } from '@activepieces/core-utils'
 import { ApFile, LATEST_CONTEXT_VERSION, PieceAuth, Property } from '@activepieces/pieces-framework'
 import { FlowActionType, FlowTriggerType, GenericStepOutput, PropertyExecutionType, PropertySettings, StepOutputStatus } from '@activepieces/shared'
 import { FlowExecutorContext } from '../../src/lib/handler/context/flow-execution-context'
 import { StepExecutionPath } from '../../src/lib/handler/context/step-execution-path'
 import { propsProcessor } from '../../src/lib/variables/props-processor'
 import { createPropsResolver } from '../../src/lib/variables/props-resolver'
+import { scriptEvaluator } from '../../src/lib/variables/script-evaluator'
 
 const propsResolverService = createPropsResolver({
     projectId: 'PROJECT_ID',
@@ -393,6 +395,55 @@ describe('Props resolver', () => {
             executionState: stateWithArray,
         })
         expect(resolvedInput).toEqual('a')
+    })
+
+    test('literal keyword tokens keep their sandbox-evaluated values', async () => {
+        const { resolvedInput: trueValue } = await propsResolverService.resolve({ unresolvedInput: '{{true}}', executionState })
+        expect(trueValue).toEqual(true)
+        const { resolvedInput: falseValue } = await propsResolverService.resolve({ unresolvedInput: '{{false}}', executionState })
+        expect(falseValue).toEqual(false)
+        const { resolvedInput: nullValue } = await propsResolverService.resolve({ unresolvedInput: '{{null}}', executionState })
+        expect(nullValue).toEqual('')
+        const { resolvedInput: undefinedValue } = await propsResolverService.resolve({ unresolvedInput: '{{undefined}}', executionState })
+        expect(undefinedValue).toEqual('')
+    })
+
+    test('unicode-escaped bracket key falls back to the sandbox and reads the decoded key', async () => {
+        const stateWithShortKey = await FlowExecutorContext.empty().upsertStep('step_1', GenericStepOutput.create({
+            type: FlowActionType.PIECE,
+            status: StepOutputStatus.SUCCEEDED,
+            input: {},
+            output: { a: 'decoded' },
+        }))
+        const { resolvedInput } = await propsResolverService.resolve({
+            unresolvedInput: '{{step_1.output[\'\\u0061\']}}',
+            executionState: stateWithShortKey,
+        })
+        expect(resolvedInput).toEqual('decoded')
+    })
+
+    test('bracket path with special-character key resolves through the fast path', async () => {
+        const stateWithWeirdKeys = await FlowExecutorContext.empty().upsertStep('step_1', GenericStepOutput.create({
+            type: FlowActionType.PIECE,
+            status: StepOutputStatus.SUCCEEDED,
+            input: {},
+            output: { 'weird key': { 'a.b': 42 } },
+        }))
+        const { resolvedInput } = await propsResolverService.resolve({
+            unresolvedInput: '{{step_1.output[\'weird key\'][\'a.b\']}}',
+            executionState: stateWithWeirdKeys,
+        })
+        expect(resolvedInput).toEqual(42)
+    })
+
+    test('resolved object is a clone, not an alias of the execution state', async () => {
+        const stepOutput = executionState.getStepOutput('trigger')
+        const { resolvedInput } = await propsResolverService.resolve<Record<string, unknown>>({ unresolvedInput: '{{trigger.output}}', executionState })
+        expect(resolvedInput).toEqual(stepOutput?.output)
+        expect(resolvedInput).not.toBe(stepOutput?.output)
+        resolvedInput.name = 'mutated'
+        const { resolvedInput: resolvedAgain } = await propsResolverService.resolve<Record<string, unknown>>({ unresolvedInput: '{{trigger.output.name}}', executionState })
+        expect(resolvedAgain).toEqual('John')
     })
 
     test('Test resolve empty text', async () => {
@@ -979,5 +1030,71 @@ describe('Array Flatter Processor', () => {
             { id: '1', name: 'item1' },
         ])
         expect(errors).toEqual({})
+    })
+})
+
+describe('Props resolver with a provided script session', () => {
+    it('starts every resolve without the step views of the previous one', async () => {
+        const scriptSession = scriptEvaluator.initSession()
+        const resolver = createPropsResolver({
+            projectId: 'PROJECT_ID',
+            engineToken: 'WORKER_TOKEN',
+            apiUrl: 'http://127.0.0.1:3000',
+            contextVersion: LATEST_CONTEXT_VERSION,
+            stepNames: ['trigger', 'step_1'],
+            scriptSession,
+        })
+        const withStep = await FlowExecutorContext.empty().upsertStep('step_1', GenericStepOutput.create({
+            type: FlowActionType.PIECE,
+            status: StepOutputStatus.SUCCEEDED,
+            input: {},
+            output: { price: 21 },
+        }))
+        try {
+            const ran = await resolver.resolve({ unresolvedInput: '{{ step_1.output.price * 2 }}', executionState: withStep })
+            const skipped = await resolver.resolve({ unresolvedInput: '{{ step_1.output.price * 2 }}', executionState: FlowExecutorContext.empty() })
+            const absent = await resolver.resolve({ unresolvedInput: '{{ typeof step_1 }}', executionState: FlowExecutorContext.empty() })
+
+            expect(ran.resolvedInput).toBe(42)
+            expect(skipped.resolvedInput).toBe('')
+            expect(absent.resolvedInput).toBe('undefined')
+        }
+        finally {
+            await scriptSession.dispose()
+        }
+    })
+
+    it('reuses the session across resolves, refreshes a changed step view and leaves disposal to the owner', async () => {
+        const createSession = vi.spyOn(deno, 'createSession')
+        const scriptSession = scriptEvaluator.initSession()
+        const dispose = vi.spyOn(scriptSession, 'dispose')
+        const resolver = createPropsResolver({
+            projectId: 'PROJECT_ID',
+            engineToken: 'WORKER_TOKEN',
+            apiUrl: 'http://127.0.0.1:3000',
+            contextVersion: LATEST_CONTEXT_VERSION,
+            stepNames: ['trigger', 'step_1'],
+            scriptSession,
+        })
+        const buildState = (price: number): Promise<FlowExecutorContext> => FlowExecutorContext.empty().upsertStep('step_1', GenericStepOutput.create({
+            type: FlowActionType.PIECE,
+            status: StepOutputStatus.SUCCEEDED,
+            input: {},
+            output: { price },
+        }))
+        try {
+            const first = await resolver.resolve({ unresolvedInput: '{{ step_1.output.price * 2 }}', executionState: await buildState(1) })
+            const second = await resolver.resolve({ unresolvedInput: '{{ step_1.output.price * 2 }}', executionState: await buildState(5) })
+
+            expect(first.resolvedInput).toBe(2)
+            expect(second.resolvedInput).toBe(10)
+            expect(createSession).toHaveBeenCalledTimes(1)
+            expect(dispose).not.toHaveBeenCalled()
+        }
+        finally {
+            createSession.mockRestore()
+            dispose.mockRestore()
+            await scriptSession.dispose()
+        }
     })
 })

@@ -1,12 +1,12 @@
 import { assertEqual, isNil } from '@activepieces/core-utils'
-import { PiecePropertyMap, StaticPropsValue, TriggerStrategy } from '@activepieces/pieces-framework'
-import { AUTHENTICATION_PROPERTY_NAME, EngineGenericError, EventPayload, ExecuteTriggerResponse, FlowTrigger, InvalidCronExpressionError, PieceTrigger, PropertySettings, ScheduleOptions, TriggerHookType, TriggerSourceScheduleType } from '@activepieces/shared'
+import { PiecePropertyMap, SetScheduleRequest, StaticPropsValue, TriggerStrategy } from '@activepieces/pieces-framework'
+import { AUTHENTICATION_PROPERTY_NAME, EngineGenericError, EventPayload, ExecuteTriggerResponse, FlowTrigger, InvalidCronExpressionError, InvalidScheduleIntervalError, PieceTrigger, PropertySettings, ScheduleOptions, TriggerHookType, TriggerSourceScheduleType } from '@activepieces/shared'
 import { isValidCron } from 'cron-validator'
 import { EngineConstants, ResolvedExecuteTriggerOperation } from '../handler/context/engine-constants'
 import { FlowExecutorContext } from '../handler/context/flow-execution-context'
 import { createFileUploader } from '../piece-context/file-uploader'
 import { createFlowsContext } from '../piece-context/flows'
-import { createContextStore } from '../piece-context/store'
+import { createContextStore, createInMemoryStore } from '../piece-context/store'
 import { utils } from '../utils'
 import { propsProcessor } from '../variables/props-processor'
 import { createPropsResolver } from '../variables/props-resolver'
@@ -68,6 +68,7 @@ export const triggerHelper = {
                 engineToken: constants.engineToken,
                 target: 'triggers',
                 contextVersion: piece.getContextInfo?.().version,
+                pieceName,
             }),
         }
         await pieceTrigger.onStart(context)
@@ -111,7 +112,18 @@ export const triggerHelper = {
                     appListeners.push({ events, identifierValue, identifierKey })
                 },
             },
-            setSchedule(request: ScheduleOptions) {
+            setSchedule(request: SetScheduleRequest) {
+                if ('intervalMs' in request) {
+                    const parsed = ScheduleOptions.safeParse({
+                        type: TriggerSourceScheduleType.INTERVAL,
+                        intervalMs: request.intervalMs,
+                    })
+                    if (!parsed.success) {
+                        throw new InvalidScheduleIntervalError(request.intervalMs)
+                    }
+                    scheduleOptions = parsed.data
+                    return
+                }
                 if (!isValidCron(request.cronExpression)) {
                     throw new InvalidCronExpressionError(request.cronExpression)
                 }
@@ -128,6 +140,7 @@ export const triggerHelper = {
                 flowVersionId: params.flowVersion.id,
             }),
             webhookUrl: params.webhookUrl,
+            isRepublish: params.isRepublish,
             auth: processedInput[AUTHENTICATION_PROPERTY_NAME],
             propsValue: processedInput,
             payload: params.triggerPayload ?? {},
@@ -146,6 +159,7 @@ export const triggerHelper = {
                 engineToken: constants.engineToken,
                 target: 'triggers',
                 contextVersion: piece.getContextInfo?.().version,
+                pieceName,
             }),
         }
         switch (params.hookType) {
@@ -178,6 +192,7 @@ export const triggerHelper = {
             case TriggerHookType.TEST: {
                 const { data: testResponse, error: testResponseError } = await utils.tryCatchAndThrowOnEngineError(() => pieceTrigger.test({
                     ...context,
+                    store: createInMemoryStore({ flowId: params.flowVersion.flowId }),
                     files: createFileUploader({
                         apiUrl: constants.internalApiUrl,
                         engineToken: params.engineToken!,
@@ -212,7 +227,7 @@ export const triggerHelper = {
                     if (verifiedError) {
                         throw verifiedError
                     }
-                    if (isNil(verified)) {
+                    if (verified !== true) {
                         throw new Error('Webhook is not verified')
                     }
                 }
@@ -258,6 +273,7 @@ async function prepareTriggerExecution({ pieceName, pieceVersion, triggerName, i
         engineToken,
         contextVersion: piece.getContextInfo?.().version,
         stepNames,
+        pieceName,
     }).resolve<StaticPropsValue<PiecePropertyMap>>({
         unresolvedInput: input,
         executionState: FlowExecutorContext.empty(),

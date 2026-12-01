@@ -1,4 +1,11 @@
-import { ApErrorParams, ErrorCode, isNil } from '@activepieces/core-utils';
+import {
+  ApErrorParams,
+  Permission,
+  ErrorCode,
+  isNil,
+  SeekPage,
+  unique,
+} from '@activepieces/core-utils';
 import {
   getAuthPropertyForValue,
   PieceAuthProperty,
@@ -7,25 +14,24 @@ import {
   AppConnectionScope,
   AppConnectionStatus,
   AppConnectionWithoutSensitiveData,
+  FlowVersionState,
   ListAppConnectionsRequestQuery,
   PLACEHOLDER_CONNECTION_TYPE,
   ReplaceAppConnectionsRequestBody,
   UpsertAppConnectionRequestBody,
 } from '@activepieces/shared';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { t } from 'i18next';
-import { useMemo } from 'react';
 import { UseFormReturn } from 'react-hook-form';
-import { useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
 
-import {
-  CURSOR_QUERY_PARAM,
-  LIMIT_QUERY_PARAM,
-} from '@/components/custom/data-table';
 import { useEmbedding } from '@/components/providers/embed-provider';
 import { internalErrorToast } from '@/components/ui/sonner';
+import { agentsApi } from '@/features/agents/api/agents';
+import { useAgentsAvailable } from '@/features/agents/hooks/agents-hooks';
+import { flowsApi } from '@/features/flows/api/flows-api';
 import { projectMembersApi } from '@/features/members/api/project-members-api';
+import { useAuthorization } from '@/hooks/authorization-hooks';
 import { api } from '@/lib/api';
 import { authenticationSession } from '@/lib/authentication-session';
 
@@ -40,6 +46,8 @@ import {
 type UseReplaceConnectionsProps = {
   setDialogOpen: (isOpen: boolean) => void;
   refetch: () => void;
+  onReplaced?: (request: ReplaceAppConnectionsRequestBody) => void;
+  connections: AppConnectionWithoutSensitiveData[];
 };
 
 type UseRenameAppConnectionProps = {
@@ -68,6 +76,21 @@ type UseUpsertAppConnectionProps = {
   ) => void;
 };
 
+function useReplaceConnectionAccess() {
+  const { embedState } = useEmbedding();
+  const hasPermissionToReplace = useAuthorization().checkAccess(
+    Permission.REPLACE_APP_CONNECTION,
+  );
+  return {
+    showReplace: !embedState.hideReplaceConnection,
+    hasPermissionToReplace,
+  };
+}
+
+export const appConnectionsHooks = {
+  useReplaceConnectionAccess,
+};
+
 export const appConnectionsMutations = {
   useUpsertAppConnection: ({
     isGlobalConnection,
@@ -77,6 +100,7 @@ export const appConnectionsMutations = {
     form,
     setOpen,
   }: UseUpsertAppConnectionProps) => {
+    const queryClient = useQueryClient();
     return useMutation({
       mutationFn: async () => {
         setErrorMessage('');
@@ -111,6 +135,10 @@ export const appConnectionsMutations = {
         return appConnectionsApi.upsert(formValues);
       },
       onSuccess: (connection) => {
+        // Every cached connection list is now out of date, whichever key it was fetched under.
+        // Refreshing only the caller's own query left other readers stale enough to describe a
+        // brand-new account as deleted.
+        void queryClient.invalidateQueries({ queryKey: ['app-connections'] });
         setOpen(false, connection);
         setErrorMessage('');
       },
@@ -250,18 +278,68 @@ export const appConnectionsMutations = {
     });
   },
 
+  useRevalidateConnection: () => {
+    const queryClient = useQueryClient();
+    return useMutation({
+      mutationFn: (connectionId: string) =>
+        appConnectionsApi.revalidate(connectionId),
+      onSuccess: (connection) => {
+        queryClient.setQueriesData<SeekPage<AppConnectionWithoutSensitiveData>>(
+          { queryKey: ['app-connections'] },
+          (page) =>
+            page && {
+              ...page,
+              data: page.data.map((row) =>
+                row.id === connection.id
+                  ? { ...row, status: connection.status }
+                  : row,
+              ),
+            },
+        );
+        if (connection.status === AppConnectionStatus.ACTIVE) {
+          toast.success(t('Success'), {
+            description: t('Connection is working.'),
+            duration: 3000,
+          });
+        } else {
+          toast.error(t('Connection failed'), {
+            description: t(
+              'This connection is no longer working. Reconnect it.',
+            ),
+            duration: 3000,
+          });
+        }
+      },
+      onError: () => {
+        internalErrorToast();
+      },
+    });
+  },
+
   useReplaceConnections: ({
     setDialogOpen,
     refetch,
+    onReplaced,
+    connections,
   }: UseReplaceConnectionsProps) => {
     return useMutation({
       mutationFn: async (request: ReplaceAppConnectionsRequestBody) => {
         await appConnectionsApi.replace(request);
       },
-      onSuccess: () => {
+      onSuccess: (_, request) => {
+        const displayNameOf = (id: string) =>
+          connections.find((connection) => connection.id === id)?.displayName ??
+          id;
         toast.success(t('Success'), {
-          description: t('Connections replaced successfully'),
+          description: t(
+            'Replaced connection {sourceName} with connection {targetName}',
+            {
+              sourceName: displayNameOf(request.sourceAppConnectionId),
+              targetName: displayNameOf(request.targetAppConnectionId),
+            },
+          ),
         });
+        onReplaced?.(request);
         setDialogOpen(false);
         refetch();
       },
@@ -294,7 +372,6 @@ type UseConnectionsProps = {
   enabled?: boolean;
   staleTime?: number;
   pieceAuth?: PieceAuthProperty | PieceAuthProperty[] | undefined;
-  showErrorDialog?: boolean;
 };
 
 export const appConnectionsQueries = {
@@ -304,13 +381,9 @@ export const appConnectionsQueries = {
     enabled,
     staleTime,
     pieceAuth,
-    showErrorDialog,
   }: UseConnectionsProps) => {
     return useQuery({
       queryKey: ['app-connections', ...extraKeys],
-      meta: showErrorDialog
-        ? { showErrorDialog: true, loadSubsetOptions: {} }
-        : undefined,
       queryFn: async () => {
         const connections = await appConnectionsApi.list(request);
         if (pieceAuth) {
@@ -334,20 +407,25 @@ export const appConnectionsQueries = {
     });
   },
 
-  useListSearchParams: () => {
-    const { search } = useLocation();
-    return useMemo(() => {
-      const sp = new URLSearchParams(search);
-      const limitParam = sp.get(LIMIT_QUERY_PARAM);
-      return {
-        cursor: sp.get(CURSOR_QUERY_PARAM) ?? undefined,
-        limit: limitParam ? parseInt(limitParam) : 10,
-        displayName: sp.get('displayName') ?? undefined,
-        ownerEmails: sp.getAll('owner'),
-        status: sp.getAll('status') as AppConnectionStatus[],
-        pieceName: sp.get('pieceName') ?? undefined,
-      };
-    }, [search]);
+  useFlowsAndAgentsUsingConnections: ({
+    connections,
+    enabled,
+  }: {
+    connections: ConnectionToCheck[];
+    enabled: boolean;
+  }) => {
+    const agentsAvailable = useAgentsAvailable();
+    return useQuery({
+      queryKey: ['app-connection-usage', connections, agentsAvailable],
+      queryFn: () =>
+        listFlowsAndAgentsUsingConnections({
+          connections,
+          agentsAvailable,
+        }),
+      enabled,
+      staleTime: 0,
+      gcTime: 0,
+    });
   },
 
   useConnectionsOwners: () => {
@@ -379,3 +457,74 @@ export const appConnectionsQueries = {
     });
   },
 };
+
+async function listFlowsAndAgentsUsingConnections({
+  connections,
+  agentsAvailable,
+}: {
+  connections: ConnectionToCheck[];
+  agentsAvailable: boolean;
+}) {
+  const projectIds = unique(
+    connections.flatMap((connection) => connection.projectIds),
+  );
+  const usagePerProject = await Promise.all(
+    projectIds.map((projectId) =>
+      listFlowsAndAgentsUsingConnectionsInProject({
+        projectId,
+        externalIds: connections
+          .filter((connection) => connection.projectIds.includes(projectId))
+          .map((connection) => connection.externalId),
+        agentsAvailable,
+      }),
+    ),
+  );
+  return {
+    flows: usagePerProject.flatMap((usage) => usage.flows),
+    agents: usagePerProject.flatMap((usage) => usage.agents),
+  };
+}
+
+async function listFlowsAndAgentsUsingConnectionsInProject({
+  projectId,
+  externalIds,
+  agentsAvailable,
+}: {
+  projectId: string;
+  externalIds: string[];
+  agentsAvailable: boolean;
+}) {
+  const flowsRequest = {
+    projectId,
+    connectionExternalIds: externalIds,
+    cursor: undefined,
+    limit: 1000,
+  };
+  const [draftFlowsPage, publishedFlowsPage, agentsPage] = await Promise.all([
+    flowsApi.list(flowsRequest),
+    flowsApi.list({
+      ...flowsRequest,
+      versionState: FlowVersionState.LOCKED,
+    }),
+    agentsAvailable
+      ? agentsApi.list({
+          projectId,
+          connectionExternalIds: externalIds,
+          limit: 100,
+        })
+      : null,
+  ]);
+  const draftFlowIds = new Set(draftFlowsPage.data.map((flow) => flow.id));
+  return {
+    flows: [
+      ...draftFlowsPage.data,
+      ...publishedFlowsPage.data.filter((flow) => !draftFlowIds.has(flow.id)),
+    ],
+    agents: agentsPage?.data ?? [],
+  };
+}
+
+type ConnectionToCheck = Pick<
+  AppConnectionWithoutSensitiveData,
+  'externalId' | 'projectIds'
+>;

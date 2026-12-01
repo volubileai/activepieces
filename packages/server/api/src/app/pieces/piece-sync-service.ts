@@ -1,8 +1,9 @@
-import { groupBy, tryCatch } from '@activepieces/core-utils'
+import { groupBy, isNil, tryCatch } from '@activepieces/core-utils'
 import { apVersionUtil } from '@activepieces/server-utils'
-import { PieceSyncMode, PieceType } from '@activepieces/shared'
+import { PieceAudienceFilter, PieceSyncMode, PieceType } from '@activepieces/shared'
 import { FastifyBaseLogger } from 'fastify'
 import semver from 'semver'
+import { AddedPiece, eventDestinationService } from '../event-destinations/event-destinations.service'
 import { rejectedPromiseHandler } from '../helper/promise-handler'
 import { system } from '../helper/system/system'
 import { AppSystemProp } from '../helper/system/system-props'
@@ -14,14 +15,13 @@ import { toolSearchReindexJob } from '../tool-search/tool-search-reindex.job'
 import { pieceCache } from './metadata/piece-cache'
 import { PieceMetadataSchema } from './metadata/piece-metadata-entity'
 import { pieceMetadataService, pieceRepos } from './metadata/piece-metadata-service'
-import { pieceBundle } from './piece-bundle'
 
 const CLOUD_API_URL = 'https://cloud.activepieces.com/api/v1/pieces'
 const syncMode = system.get<PieceSyncMode>(AppSystemProp.PIECES_SYNC_MODE)
+const CACHE_INVALIDATION_INTERVAL_MS = 15_000
 
 export const pieceSyncService = (log: FastifyBaseLogger) => ({
     async setup(): Promise<void> {
-        pieceBundle(log).registerJobHandler()
         systemJobHandlers.registerJobHandler(SystemJobName.PIECES_SYNC, async function syncPiecesJobHandler(): Promise<void> {
             await pieceSyncService(log).sync({ publishCacheRefresh: true })
         })
@@ -54,11 +54,12 @@ export const pieceSyncService = (log: FastifyBaseLogger) => ({
                 },
             }), listCloudPieces()])
             log.info({ dbCount: dbPieces.length, cloudCount: cloudPieces.length }, 'Fetched pieces from DB and Cloud')
-            const added = await installNewPieces(cloudPieces, dbPieces, log, publishCacheRefresh)
+            const { added, addedPieces, fetchFailed } = await installNewPieces(cloudPieces, dbPieces, log, publishCacheRefresh)
             const deleted = await deletePiecesIfNotOnCloud(dbPieces, cloudPieces, log)
 
             log.info({
                 added,
+                fetchFailed,
                 deleted,
                 durationMs: Math.floor(performance.now() - startTime),
             }, 'Piece synchronization completed')
@@ -71,6 +72,7 @@ export const pieceSyncService = (log: FastifyBaseLogger) => ({
             if ((added > 0 || deleted > 0) && isToolSearchEnabled()) {
                 rejectedPromiseHandler(toolSearchReindexJob(log).enqueue({ type: 'all' }), log)
             }
+            rejectedPromiseHandler(eventDestinationService(log).triggerOnAllPlatforms({ addedPieces }), log)
         }
         catch (error) {
             log.error({ error }, 'Error syncing pieces')
@@ -85,21 +87,30 @@ async function deletePiecesIfNotOnCloud(dbPieces: PieceMetadataOnly[], cloudPiec
     return piecesToDelete.length
 }
 
-async function installNewPieces(cloudPieces: PieceRegistryResponse[], dbPieces: PieceMetadataOnly[], log: FastifyBaseLogger, _publishCacheRefresh: boolean): Promise<number> {
+async function installNewPieces(cloudPieces: PieceRegistryResponse[], dbPieces: PieceMetadataOnly[], log: FastifyBaseLogger, _publishCacheRefresh: boolean): Promise<{ added: number, addedPieces: AddedPiece[], fetchFailed: number }> {
     const dbMap = new Map<string, true>(dbPieces.map(dbPiece => [`${dbPiece.name}:${dbPiece.version}`, true]))
     const newPiecesToFetch = cloudPieces.filter(piece => !dbMap.has(`${piece.name}:${piece.version}`))
     const batchSize = 5
+    let added = 0
+    let fetchFailed = 0
+    const addedPieces: AddedPiece[] = []
+    let addedAtLastInvalidation = 0
+    let lastInvalidationTime = performance.now()
     for (let done = 0; done < newPiecesToFetch.length; done += batchSize) {
         const currentBatch = newPiecesToFetch.slice(done, done + batchSize)
         await Promise.all(currentBatch.map(async (piece) => {
-            const url = `${CLOUD_API_URL}/${piece.name}${piece.version ? '?version=' + piece.version : ''}`
-            const response = await fetch(url)
-            if (!response.ok) {
-                log.warn({ piece: { name: piece.name, version: piece.version }, status: response.status }, '[pieceSyncService#installNewPieces] Error reading piece metadata')
+            const queryParams = new URLSearchParams({ audience: PieceAudienceFilter.ALL })
+            if (piece.version) {
+                queryParams.append('version', piece.version)
+            }
+            const url = `${CLOUD_API_URL}/${piece.name}?${queryParams.toString()}`
+            const { data: pieceMetadata, error: fetchError } = await tryCatch(() => fetchPieceMetadata(url))
+            if (fetchError) {
+                log.warn({ piece: { name: piece.name, version: piece.version }, error: fetchError }, '[pieceSyncService#installNewPieces] Error reading piece metadata')
+                fetchFailed++
                 return
             }
-            const pieceMetadata = await response.json()
-            const { error } = await tryCatch(() => pieceMetadataService(log).create({
+            const { data: created, error } = await tryCatch(() => pieceMetadataService(log).create({
                 pieceMetadata,
                 packageType: pieceMetadata.packageType,
                 pieceType: pieceMetadata.pieceType,
@@ -108,12 +119,40 @@ async function installNewPieces(cloudPieces: PieceRegistryResponse[], dbPieces: 
             if (error) {
                 log.debug({ piece: { name: piece.name, version: piece.version } }, '[pieceSyncService#installNewPieces] Piece already exists, skipping')
             }
+            else {
+                added++
+                const { piece: savedPiece, previousVersion } = created
+                if (savedPiece.pieceType === PieceType.OFFICIAL && isNil(savedPiece.platformId)) {
+                    addedPieces.push({
+                        name: savedPiece.name,
+                        displayName: savedPiece.displayName,
+                        version: savedPiece.version,
+                        previousVersion,
+                        minimumSupportedRelease: savedPiece.minimumSupportedRelease,
+                        maximumSupportedRelease: savedPiece.maximumSupportedRelease,
+                        deprecated: savedPiece.deprecated,
+                    })
+                }
+            }
         }))
+        if (added > addedAtLastInvalidation && performance.now() - lastInvalidationTime > CACHE_INVALIDATION_INTERVAL_MS) {
+            await pieceCache(log).invalidate()
+            addedAtLastInvalidation = added
+            lastInvalidationTime = performance.now()
+        }
     }
-    if (newPiecesToFetch.length > 0) {
+    if (added > addedAtLastInvalidation) {
         await pieceCache(log).invalidate()
     }
-    return newPiecesToFetch.length
+    return { added, addedPieces, fetchFailed }
+}
+
+async function fetchPieceMetadata(url: string) {
+    const response = await fetch(url)
+    if (!response.ok) {
+        throw new Error(`Failed to fetch piece metadata: ${response.status}`)
+    }
+    return response.json()
 }
 
 

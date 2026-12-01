@@ -1,11 +1,6 @@
+import { PersonalizationUseCase } from '@activepieces/shared';
 import { t } from 'i18next';
-import {
-  ArrowUpRight,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Settings,
-} from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
   CSSProperties,
@@ -16,15 +11,121 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { matchPath, useLocation } from 'react-router-dom';
 
+import { LogoPlate } from '@/components/custom/logo-plate';
+import { TextWithTooltip } from '@/components/custom/text-with-tooltip';
 import { Button } from '@/components/ui/button';
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
+import { usePersonalization } from '@/features/chat/lib/use-personalization';
+import { DEFAULT_USE_CASES } from '@/features/chat/use-cases/default-use-cases';
+import { useCaseArtIds } from '@/features/chat/use-cases/use-case-art-ids';
+import {
+  ResolvedUseCase,
+  UseCaseCard,
+} from '@/features/chat/use-cases/use-case-card';
 import { piecesHooks } from '@/features/pieces/hooks/pieces-hooks';
+import { MOTION } from '@/features/workspace/lib/chat-layout';
+import {
+  chatPanelUtils,
+  useChatPanel,
+} from '@/features/workspace/lib/chat-panel-open';
+import { windowSizeHooks } from '@/features/workspace/lib/window-size-hooks';
+import { useIsPlatformAdmin } from '@/hooks/authorization-hooks';
 import { userHooks } from '@/hooks/user-hooks';
+import { routesThatRequireProjectId } from '@/lib/route-utils';
 import { cn } from '@/lib/utils';
 
-export function EmptyState({
+import { OnboardingWelcome } from './onboarding-welcome';
+
+export function ChatEmptyState({
+  incognito,
+  hasInput,
+  onboarding,
+  showFlowCards,
+  onSend,
+  onFill,
+}: {
+  incognito: boolean;
+  hasInput: boolean;
+  onboarding: boolean;
+  showFlowCards: boolean;
+  onSend: (text: string) => void;
+  onFill: (text: string) => void;
+}) {
+  return (
+    <div className="h-full">
+      <div data-empty-state="narrow" className="h-full @chat-md/chat:hidden">
+        <NarrowEmptyState onSend={onSend} onFill={onFill} />
+      </div>
+      <div
+        data-empty-state="wide"
+        className="hidden h-full @chat-md/chat:block"
+      >
+        {onboarding ? (
+          <OnboardingWelcome />
+        ) : (
+          <WideEmptyState
+            incognito={incognito}
+            hasInput={hasInput}
+            showFlowCards={showFlowCards}
+            onSuggestionClick={onFill}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function NarrowEmptyState({
+  onSend,
+  onFill,
+}: {
+  onSend: (text: string) => void;
+  onFill: (text: string) => void;
+}) {
+  const { data: user } = userHooks.useCurrentUser();
+  const { pathname } = useLocation();
+  const onResource = RESOURCE_PAGES.some(
+    (pattern) => matchPath({ path: pattern, end: false }, pathname) !== null,
+  );
+  const name = user?.firstName;
+  const suggestions = narrowSuggestions({ onResource });
+  return (
+    <div className="flex h-full flex-col justify-end gap-3 px-3 pb-3 @chat-sm/chat:px-6">
+      <p className="text-base font-semibold text-gray-12">
+        {name
+          ? t('Hi {name}, what can I help with?', { name })
+          : t('What can I help with?')}
+      </p>
+      <div className="flex flex-col items-start gap-1.5">
+        {suggestions.map(({ text, kind }) => {
+          return (
+            <Button
+              key={text}
+              variant="ghost"
+              onClick={() => (kind === 'build' ? onFill(text) : onSend(text))}
+              className="h-auto max-w-full justify-start rounded-full border px-3 py-1.5 text-gray-11 hover:bg-gray-3 active:bg-gray-4"
+            >
+              <TextWithTooltip tooltipMessage={text}>
+                <span className="min-w-0">{text}</span>
+              </TextWithTooltip>
+            </Button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function WideEmptyState({
   onSuggestionClick,
   incognito,
   hasInput,
@@ -36,11 +137,16 @@ export function EmptyState({
 }) {
   const { data: currentUser } = userHooks.useCurrentUser();
   const firstName = currentUser?.firstName ?? '';
+  const personalization = usePersonalization({ enabled: !incognito });
+  const cards = useMemo(
+    () => resolveCards({ researched: personalization.useCases }),
+    [personalization.useCases],
+  );
 
   if (incognito) {
     return (
-      <div className="flex min-h-full flex-col justify-center pt-8 pb-6">
-        <div className="max-w-3xl mx-auto px-4 sm:px-6 w-full">
+      <div className="flex min-h-full flex-col justify-center px-6 pt-8 pb-6">
+        <div className="max-w-3xl mx-auto w-full">
           <Greeting firstName={firstName} incognito />
         </div>
       </div>
@@ -48,18 +154,16 @@ export function EmptyState({
   }
 
   return (
-    <div className="flex min-h-full flex-col pt-12 sm:pt-16 pb-6">
-      <div className="max-w-3xl mx-auto px-4 sm:px-6 w-full">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-8 sm:gap-10">
-          <div className="min-w-0 sm:flex-1 sm:max-w-md">
+    <div className="flex min-h-full flex-col px-6 pt-16 pb-6">
+      <div className="max-w-3xl mx-auto w-full">
+        <div className="flex flex-row items-center gap-10">
+          <div className="min-w-0 flex-1 max-w-md">
             <Greeting firstName={firstName} incognito={false} />
           </div>
-          <div className="hidden sm:contents">
-            <AppMarquee />
-          </div>
+          <AppMarquee />
         </div>
         <CollapseOnInput collapsed={hasInput}>
-          <ExampleCards onSuggestionClick={onSuggestionClick} />
+          <ExampleCards cards={cards} onSuggestionClick={onSuggestionClick} />
         </CollapseOnInput>
       </div>
     </div>
@@ -76,46 +180,94 @@ function CollapseOnInput({
   return (
     <div
       className={cn(
-        'grid transition-all duration-300 ease-out',
+        'grid transition-opacity duration-(--dur-base) ease-(--ease-ap-out) motion-reduce:transition-none',
         collapsed ? 'grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100',
       )}
     >
-      <div className="overflow-hidden">{children}</div>
+      <div className="min-h-0 overflow-y-clip">{children}</div>
     </div>
   );
 }
 
 export function SetupRequiredState() {
-  const navigate = useNavigate();
+  const isAdmin = useIsPlatformAdmin();
+
+  const connect = () => {
+    chatPanelUtils.openBeside({
+      route: '/platform/ai',
+      push: true,
+      name: t('AI providers'),
+    });
+    if (!windowSizeHooks.isPhone()) {
+      useChatPanel.getState().setOpen(true);
+    }
+  };
 
   return (
-    <div className="flex flex-col items-center justify-center h-full text-center gap-4 py-20 flex-1 min-w-0">
-      <div className="flex items-center justify-center h-16 w-16 rounded-2xl bg-muted">
-        <Settings className="h-8 w-8 text-muted-foreground" />
-      </div>
-      <div className="space-y-2">
-        <h2 className="text-xl font-semibold">
-          {t('Set up an AI provider to get started')}
-        </h2>
-        <p className="text-muted-foreground text-sm max-w-md">
-          {t(
-            'AI Chat requires an AI provider. Add your provider in the AI settings to start chatting.',
+    <ChatNotice
+      icon={<Sparkles className="size-5 text-gray-11" />}
+      title={t('Chat needs an AI provider')}
+      body={
+        isAdmin
+          ? t('Connect an AI provider to start chatting.')
+          : t('Ask an admin to connect an AI provider.')
+      }
+      action={
+        isAdmin ? (
+          <Button size="sm" onClick={connect}>
+            {t('Connect an AI provider')}
+          </Button>
+        ) : null
+      }
+    />
+  );
+}
+
+function ChatNotice({
+  icon,
+  title,
+  body,
+  action,
+}: {
+  icon: ReactNode;
+  title: string;
+  body?: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="@container flex h-full min-w-0 flex-1 flex-col">
+      <Empty className="items-center justify-center gap-3 rounded-none px-4 pt-4 pb-6 text-center md:px-4 md:pt-4 md:pb-6 @chat-md:px-6">
+        <EmptyHeader className="items-center gap-0 text-center">
+          <EmptyMedia
+            variant="icon"
+            className="mb-3 rounded-lg @chat-md:size-12"
+          >
+            {icon}
+          </EmptyMedia>
+          <EmptyTitle
+            className="text-gray-12 @chat-md:text-xl"
+            role="heading"
+            aria-level={2}
+          >
+            {title}
+          </EmptyTitle>
+          {body && (
+            <EmptyDescription className="mt-1 max-w-md text-sm">
+              {body}
+            </EmptyDescription>
           )}
-        </p>
-      </div>
-      <Button onClick={() => navigate('/platform/setup/ai')} className="gap-2">
-        <Settings className="h-4 w-4" />
-        {t('Go to AI Settings')}
-      </Button>
+        </EmptyHeader>
+        {action}
+      </Empty>
     </div>
   );
 }
 
 export function MessageSkeletons() {
   return (
-    <div className="space-y-8 animate-in fade-in duration-300 py-4">
+    <div className="space-y-8 animate-in fade-in duration-(--dur-base) ease-(--ease-ap-out) py-4 motion-reduce:animate-none">
       <div className="flex justify-end">
-        <Skeleton className="h-10 w-48 rounded-2xl" />
+        <Skeleton className="h-10 w-48 rounded-xl" />
       </div>
       <div className="space-y-2">
         <Skeleton className="h-4 w-3/4" />
@@ -133,6 +285,7 @@ function Greeting({
   firstName: string;
   incognito: boolean;
 }) {
+  const reduced = useReducedMotion();
   const headline = useMemo(
     () =>
       GREETING_HEADLINES[Math.floor(Math.random() * GREETING_HEADLINES.length)],
@@ -142,11 +295,11 @@ function Greeting({
   return (
     <motion.div
       className="flex flex-col items-start gap-3.5"
-      initial={{ opacity: 0, y: 12 }}
+      initial={{ opacity: 0, y: reduced ? 0 : 4 }}
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.4 }}
+      transition={{ duration: MOTION.base, ease: MOTION.easeOut }}
     >
-      <h1 className="text-4xl sm:text-5xl font-bold leading-[1.1] text-balance font-sentient">
+      <h1 className="text-3xl sm:text-5xl font-semibold leading-tight text-balance font-serif">
         {incognito
           ? t('Private Chat')
           : firstName
@@ -154,7 +307,7 @@ function Greeting({
           : t(headline.plain)}
       </h1>
       {!incognito && (
-        <p className="text-base text-muted-foreground max-w-xl">
+        <p className="text-base text-gray-11 max-w-xl">
           {t(
             "I don't just answer questions — I do the work, end to end, across every app you use. Whatever you're picturing, I can probably go further.",
           )}
@@ -191,7 +344,7 @@ const AppMarquee = memo(function AppMarquee() {
         {[0, 1, 2].map((col) => (
           <div key={col} className="flex flex-col gap-3">
             {Array.from({ length: 4 }).map((_, i) => (
-              <Skeleton key={i} className="size-14 rounded-2xl" />
+              <Skeleton key={i} className="size-14 rounded-xl" />
             ))}
           </div>
         ))}
@@ -219,10 +372,10 @@ const AppMarquee = memo(function AppMarquee() {
             paused={!!reducedMotion}
           />
         ))}
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-10 bg-linear-to-b from-background to-background/0" />
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-10 bg-linear-to-t from-background to-background/0" />
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-10 bg-linear-to-b from-gray-1 to-gray-1/0" />
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-10 bg-linear-to-t from-gray-1 to-gray-1/0" />
       </div>
-      <span className="text-xs font-medium text-muted-foreground">
+      <span className="text-xs font-medium text-gray-11">
         {t('{count}+ apps', { count: moreCount })}
       </span>
     </div>
@@ -265,24 +418,22 @@ const MarqueeColumn = memo(function MarqueeColumn({
       }
     >
       {strip.map((app, i) => (
-        <div
+        <LogoPlate
           key={`${app.name}-${i}`}
-          className="size-14 shrink-0 overflow-hidden rounded-2xl bg-background shadow-sm ring-1 ring-border/50 mb-3"
-        >
-          <img
-            src={app.logoUrl}
-            alt={app.displayName}
-            className="w-full h-full rounded-2xl object-contain p-2.5"
-          />
-        </div>
+          src={app.logoUrl}
+          alt={app.displayName}
+          className="mb-3 size-14 rounded-xl p-2.5 shadow-sm ring-1 ring-gray-6/50"
+        />
       ))}
     </div>
   );
 });
 
 function ExampleCards({
+  cards,
   onSuggestionClick,
 }: {
+  cards: ResolvedUseCase[];
   onSuggestionClick: (text: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -291,35 +442,33 @@ function ExampleCards({
   const handleToggle = () => setExpanded((value) => !value);
 
   return (
-    <div className="mt-16">
+    <div className={cn('mt-16', expanded && 'pb-16')}>
       {expanded ? (
         <motion.div
-          className="grid grid-cols-1 gap-4 sm:grid-cols-6"
+          className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
           initial={reducedMotion ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
-          transition={{ duration: 0.18, ease: 'easeOut' }}
+          transition={{ duration: MOTION.base, ease: MOTION.easeOut }}
         >
-          {ALL_EXAMPLE_CARDS.map((card, i) => (
-            <ExampleCard
-              key={card.title}
+          {cards.map((card) => (
+            <UseCaseCard
+              key={card.key}
               card={card}
               delay={0}
-              animateIn={false}
-              onSuggestionClick={onSuggestionClick}
-              largeText={i < 2}
-              className={i < 2 ? 'sm:col-span-3' : 'sm:col-span-2'}
+              onSelect={onSuggestionClick}
+              className="h-full w-full"
             />
           ))}
         </motion.div>
       ) : (
         <CardCarousel>
-          {EXAMPLE_CARDS.map((card, i) => (
-            <ExampleCard
-              key={card.title}
+          {cards.slice(0, COLLAPSED_CARD_COUNT).map((card, i) => (
+            <UseCaseCard
+              key={card.key}
               card={card}
-              delay={0.15 + i * 0.08}
-              onSuggestionClick={onSuggestionClick}
-              large
+              delay={i * CARD_STAGGER_S}
+              onSelect={onSuggestionClick}
+              className="min-w-[150px] flex-1 basis-0"
             />
           ))}
         </CardCarousel>
@@ -329,12 +478,12 @@ function ExampleCards({
         <button
           type="button"
           onClick={handleToggle}
-          className="flex items-center gap-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+          className="flex items-center gap-1.5 text-sm font-medium text-gray-11 transition-colors duration-(--dur-micro) ease-[ease] hover:text-gray-12 cursor-pointer"
         >
           {expanded ? t('Show less') : t('More and bigger')}
           <ChevronDown
             className={cn(
-              'size-4 transition-transform duration-300',
+              'size-4 transition-transform duration-(--dur-base) ease-(--ease-ap-out) motion-reduce:transition-none',
               expanded && 'rotate-180',
             )}
           />
@@ -408,14 +557,14 @@ function CardCarousel({ children }: { children: ReactNode }) {
       <div
         aria-hidden
         className={cn(
-          'pointer-events-none absolute inset-y-0 left-0 z-20 w-16 bg-gradient-to-r from-background to-transparent transition-opacity duration-300',
+          'pointer-events-none absolute inset-y-0 left-0 z-20 w-16 bg-gradient-to-r from-gray-1 to-transparent transition-opacity duration-(--dur-base) ease-(--ease-ap-out)',
           edges.atStart ? 'opacity-0' : 'opacity-100',
         )}
       />
       <div
         aria-hidden
         className={cn(
-          'pointer-events-none absolute inset-y-0 right-0 z-20 w-16 bg-gradient-to-l from-background to-transparent transition-opacity duration-300',
+          'pointer-events-none absolute inset-y-0 right-0 z-20 w-16 bg-gradient-to-l from-gray-1 to-transparent transition-opacity duration-(--dur-base) ease-(--ease-ap-out)',
           edges.atEnd ? 'opacity-0' : 'opacity-100',
         )}
       />
@@ -428,7 +577,7 @@ function CardCarousel({ children }: { children: ReactNode }) {
       <div
         ref={scrollerRef}
         onScroll={updateEdges}
-        className="flex snap-x gap-4 overflow-x-auto scroll-smooth pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex w-[calc(100%+0.25rem)] -translate-x-0.5 snap-x gap-4 overflow-x-auto scroll-smooth px-0.5 pt-0.5 pb-2 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {children}
       </div>
@@ -467,83 +616,12 @@ function CarouselArrow({
       aria-label={direction === 'left' ? t('Scroll left') : t('Scroll right')}
       onClick={onClick}
       className={cn(
-        'absolute top-1/2 z-30 flex size-9 -translate-y-1/2 items-center justify-center rounded-full border border-border bg-background/90 text-foreground shadow-md backdrop-blur transition-colors hover:bg-background',
+        'absolute top-1/2 z-30 flex size-9 -translate-y-1/2 items-center justify-center rounded-full border border-gray-6 bg-gray-1/90 text-gray-12 shadow-md backdrop-blur transition-colors duration-(--dur-micro) ease-[ease] hover:bg-gray-1',
         direction === 'left' ? 'left-2' : 'right-2',
       )}
     >
       <Icon className="size-5" />
     </button>
-  );
-}
-
-function ExampleCard({
-  card,
-  delay,
-  onSuggestionClick,
-  large = false,
-  largeText = false,
-  animateIn = true,
-  className,
-}: {
-  card: ExampleCardData;
-  delay: number;
-  onSuggestionClick: (text: string) => void;
-  large?: boolean;
-  largeText?: boolean;
-  animateIn?: boolean;
-  className?: string;
-}) {
-  const emphasized = large || largeText;
-  const [imgError, setImgError] = useState(false);
-  const src = `/chat-suggestions/cards/${card.id}.webp`;
-
-  return (
-    <motion.button
-      type="button"
-      className={cn(
-        'group relative flex aspect-video cursor-pointer overflow-hidden rounded-xl text-left ring-1 ring-border/60',
-        large
-          ? 'w-[78vw] max-w-[360px] shrink-0 snap-start sm:w-[360px]'
-          : 'w-full',
-        imgError && 'bg-neutral-900',
-        className,
-      )}
-      onClick={() => onSuggestionClick(card.prompt)}
-      initial={animateIn ? { opacity: 0, y: 8 } : false}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.3, delay }}
-    >
-      {!imgError && (
-        <img
-          src={src}
-          alt=""
-          aria-hidden
-          loading="lazy"
-          onError={() => setImgError(true)}
-          className="absolute inset-0 h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-105"
-        />
-      )}
-      <div
-        aria-hidden
-        className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent"
-      />
-      <div
-        className={cn(
-          'relative z-10 flex h-full w-full items-end justify-start',
-          emphasized ? 'p-5' : 'p-4',
-        )}
-      >
-        <h3
-          className={cn(
-            'font-bold leading-tight text-white [text-shadow:_0_1px_12px_rgb(0_0_0_/_60%)]',
-            emphasized ? 'text-2xl sm:text-3xl' : 'text-lg',
-          )}
-        >
-          {t(card.title)}
-        </h3>
-      </div>
-      <ArrowUpRight className="absolute right-3 top-3 z-10 size-4 text-white/0 transition-colors duration-300 group-hover:text-white/90" />
-    </motion.button>
   );
 }
 
@@ -579,83 +657,64 @@ const FEATURED_APP_NAMES = [
   '@activepieces/piece-openai',
 ];
 
-const EXAMPLE_CARDS: ExampleCardData[] = [
-  {
-    id: 'fill-pipeline',
-    title: 'Fill my pipeline',
-    prompt: 'Fill my pipeline',
-  },
-  { id: 'close-deals', title: 'Close my deals', prompt: 'Close my deals' },
-  {
-    id: 'take-from-rivals',
-    title: 'Take customers from my rivals',
-    prompt: 'Take customers from my rivals',
-  },
-  { id: 'clone-me', title: 'Clone me', prompt: 'Clone me' },
-];
-
-const MORE_EXAMPLE_CARDS: ExampleCardData[] = [
-  { id: 'chase-leads', title: 'Chase my leads', prompt: 'Chase my leads' },
-  {
-    id: 'get-invoices-paid',
-    title: 'Get my invoices paid',
-    prompt: 'Get my invoices paid',
-  },
-  {
-    id: 'chase-late-payers',
-    title: 'Chase down my late payers',
-    prompt: 'Chase down my late payers',
-  },
-  {
-    id: 'grow-following',
-    title: 'Grow my following',
-    prompt: 'Grow my following',
-  },
-  { id: 'run-socials', title: 'Run my socials', prompt: 'Run my socials' },
-  { id: 'write-posts', title: 'Write my posts', prompt: 'Write my posts' },
-  {
-    id: 'win-back-customers',
-    title: 'Win back my customers',
-    prompt: 'Win back my customers',
-  },
-  {
-    id: 'answer-customers',
-    title: 'Answer my customers',
-    prompt: 'Answer my customers',
-  },
-  {
-    id: 'onboard-signups',
-    title: 'Onboard my new signups',
-    prompt: 'Onboard my new signups',
-  },
-  {
-    id: 'prep-meetings',
-    title: 'Prep me for meetings',
-    prompt: 'Prep me for meetings',
-  },
-  { id: 'run-my-day', title: 'Run my day', prompt: 'Run my day' },
-  { id: 'do-my-hiring', title: 'Do my hiring', prompt: 'Do my hiring' },
-  { id: 'squash-bugs', title: 'Squash my bugs', prompt: 'Squash my bugs' },
-];
-
-const ALL_EXAMPLE_CARDS: ExampleCardData[] = [
-  ...EXAMPLE_CARDS,
-  ...MORE_EXAMPLE_CARDS,
-];
-
 type ResolvedApp = {
   name: string;
   displayName: string;
   logoUrl: string;
 };
 
-type ExampleCardData = {
-  id: string;
-  title: string;
-  prompt: string;
-};
-
 type GreetingHeadline = {
   withName: string;
   plain: string;
 };
+
+function resolveCards({
+  researched,
+}: {
+  researched: PersonalizationUseCase[] | null;
+}): ResolvedUseCase[] {
+  if (researched && researched.length > 0) {
+    return useCaseArtIds.withUniqueArt(
+      researched.map((card) => ({
+        key: card.id,
+        imageId: card.imageId,
+        title: card.title,
+        prompt: card.prompt,
+        ...(card.kind ? { kind: card.kind } : {}),
+      })),
+    );
+  }
+  return DEFAULT_USE_CASES.map((card) => ({
+    key: card.id,
+    imageId: card.id,
+    title: card.title,
+    prompt: card.prompt,
+  }));
+}
+
+function narrowSuggestions({
+  onResource,
+}: {
+  onResource: boolean;
+}): Suggestion[] {
+  const general: Suggestion[] = [
+    { text: t('Build me a flow for new leads'), kind: 'build' },
+    { text: t('Which flows saved the most time this month?'), kind: 'ask' },
+    { text: t('Why did my last run fail?'), kind: 'ask' },
+  ];
+  const all: Suggestion[] = onResource
+    ? [{ text: t('What can I do on this page?'), kind: 'ask' }, ...general]
+    : general;
+  return all.slice(0, NARROW_SUGGESTION_COUNT);
+}
+
+const COLLAPSED_CARD_COUNT = 4;
+const NARROW_SUGGESTION_COUNT = 3;
+const CARD_STAGGER_S = 0.03;
+
+const RESOURCE_PAGES = [
+  `/projects/:projectId${routesThatRequireProjectId.singleFlow}`,
+  `/projects/:projectId${routesThatRequireProjectId.singleTable}`,
+];
+
+type Suggestion = { text: string; kind: 'build' | 'ask' };

@@ -1,7 +1,6 @@
 import { Navigate, useLocation } from 'react-router-dom';
 
-import { SocketProvider } from '@/components/providers/socket-provider';
-import { useTelemetry } from '@/components/providers/telemetry-provider';
+import { AutomaticTrialActivation } from '@/features/billing';
 import { projectCollectionUtils } from '@/features/projects';
 import { flagsHooks } from '@/hooks/flags-hooks';
 import { platformHooks } from '@/hooks/platform-hooks';
@@ -14,11 +13,9 @@ type AllowOnlyLoggedInUserOnlyGuardProps = {
 export const AllowOnlyLoggedInUserOnlyGuard = ({
   children,
 }: AllowOnlyLoggedInUserOnlyGuardProps) => {
-  const { reset } = useTelemetry();
   const location = useLocation();
   if (!authenticationSession.isLoggedIn()) {
     authenticationSession.logOut();
-    reset();
     const searchParams = new URLSearchParams();
     searchParams.set('from', location.pathname + location.search);
     return <Navigate to={`/sign-in?${searchParams.toString()}`} replace />;
@@ -26,8 +23,17 @@ export const AllowOnlyLoggedInUserOnlyGuard = ({
   if (authenticationSession.isOnboarding()) {
     return <Navigate to="/create-platform" replace />;
   }
+  return <LoggedInSession>{children}</LoggedInSession>;
+};
+
+function LoggedInSession({ children }: { children: React.ReactNode }) {
   platformHooks.useCurrentPlatform();
   flagsHooks.useFlags();
   projectCollectionUtils.useCurrentProject();
-  return <SocketProvider>{children}</SocketProvider>;
-};
+  return (
+    <>
+      <AutomaticTrialActivation />
+      {children}
+    </>
+  );
+}

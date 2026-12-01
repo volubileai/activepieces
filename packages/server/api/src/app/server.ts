@@ -1,14 +1,13 @@
 import path from 'path'
-import { apId, ApMultipartFile, spreadIfDefined } from '@activepieces/core-utils'
-import { apLogger, wideEvent } from '@activepieces/server-utils'
+import { apId, isNil, spreadIfDefined } from '@activepieces/core-utils'
+import { apLogger, evlogFastify, posthogConfig, useWideEventLogger, wideEvent } from '@activepieces/server-utils'
 import { ApEnvironment, maxSocketHttpBufferSizeBytes } from '@activepieces/shared'
 import cors from '@fastify/cors'
 import formBody from '@fastify/formbody'
 import fastifyHttpProxy from '@fastify/http-proxy'
-import fastifyMultipart, { MultipartFile } from '@fastify/multipart'
+import fastifyMultipart from '@fastify/multipart'
 import fastifyStatic from '@fastify/static'
-import { evlog as evlogFastify, useLogger as useWideEventLogger } from 'evlog/fastify'
-import fastify, { FastifyInstance } from 'fastify'
+import fastify, { FastifyInstance, FastifyRequest } from 'fastify'
 import { fastifyRawBody } from 'fastify-raw-body'
 import fastifySocketIO from 'fastify-socket'
 import { validatorCompiler } from 'fastify-type-provider-zod'
@@ -27,6 +26,7 @@ import { system } from './helper/system/system'
 import { AppSystemProp } from './helper/system/system-props'
 import { mcpOAuthHttpController, mcpPlatformHttpController } from './mcp/oauth/mcp-oauth.controller'
 import { mcpOAuthRootModule } from './mcp/oauth/mcp-oauth.module'
+import { platformAdminApi } from './mcp/platform-admin/platform-admin-api'
 
 
 export let app: FastifyInstance | undefined = undefined
@@ -44,6 +44,7 @@ export const setupServer = async (): Promise<FastifyInstance> => {
     }
 
     await app.register(async (apiApp) => {
+        platformAdminApi.collectRoutes(apiApp)
         await apiApp.register(healthModule)
         if (system.isApp()) {
             await setupApp(apiApp)
@@ -68,7 +69,7 @@ export const setupServer = async (): Promise<FastifyInstance> => {
     }
 
     if (system.isApp()) {
-        const posthogIngestionHost = 'https://us.i.posthog.com'
+        const posthogIngestionHost = posthogConfig.host
         const posthogAssetsHost = 'https://us-assets.i.posthog.com'
         await app.register(async (ingestScope) => {
             ingestScope.removeAllContentTypeParsers()
@@ -105,16 +106,16 @@ export const setupServer = async (): Promise<FastifyInstance> => {
         const frontendPath = path.resolve(process.cwd(), 'dist/packages/web')
         await app.register(fastifyStatic, {
             root: frontendPath,
-            setHeaders: (res, filepath) => {
+            setHeaders: (reply, filepath) => {
                 const normalized = filepath.replace(/\\/g, '/')
                 if (normalized.endsWith('.html')) {
-                    void res.setHeader('Cache-Control', 'no-cache')
+                    void reply.header('Cache-Control', 'no-cache')
                 }
                 else if (normalized.includes('/assets/')) {
-                    void res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
+                    void reply.header('Cache-Control', 'public, max-age=31536000, immutable')
                 }
                 else {
-                    void res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate')
+                    void reply.header('Cache-Control', 'public, max-age=0, must-revalidate')
                 }
             },
         })
@@ -133,15 +134,14 @@ export const setupServer = async (): Promise<FastifyInstance> => {
         return reply.code(404).send({ statusCode: 404, error: 'Not Found', message: 'Route not found' })
     })
 
-    app.addHook('onSend', async (request, reply) => {
+    app.addHook('onSend', (request, reply, payload, done) => {
         void reply.header('X-Content-Type-Options', 'nosniff')
         void reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload')
-        if (!reply.hasHeader('Content-Security-Policy')) {
-            const frameAncestors = await embedSecurity(request.log).getFrameAncestorsHeader({
-                hostname: networkUtils.getRequestHost(request),
-            })
+        const frameAncestors = frameAncestorsByRequest.get(request)
+        if (!reply.hasHeader('Content-Security-Policy') && !isNil(frameAncestors)) {
             void reply.header('Content-Security-Policy', frameAncestors)
         }
+        done(null, payload)
     })
 
     return app
@@ -177,17 +177,13 @@ async function setupBaseApp(): Promise<FastifyInstance> {
         }
     })
 
+    // No attachFieldsToBody: consumers read files/fields explicitly via request.file()/parts(),
+    // so large uploads (webhook files) can stream to storage instead of being buffered whole.
+    // A route whose schema expects ApMultipartFile on the body must attach
+    // attachMultipartFieldsToBody (helper/multipart-body.ts) itself, or its validation will fail.
     await app.register(fastifyMultipart, {
-        attachFieldsToBody: 'keyValues',
-        async onFile(part: MultipartFile) {
-            const apFile: ApMultipartFile = {
-                filename: part.filename,
-                data: await part.toBuffer(),
-                type: 'file',
-                mimetype: part.mimetype,
-            };
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            (part as any).value = apFile
+        limits: {
+            fileSize: fileSizeLimit * 1024 * 1024,
         },
     })
     exceptionHandler.initializeSentry(system.get(AppSystemProp.SENTRY_DSN))
@@ -203,6 +199,12 @@ async function setupBaseApp(): Promise<FastifyInstance> {
 
     await app.register(formBody, { parser: (str) => qs.parse(str) })
     app.setErrorHandler(errorHandler)
+    app.addHook('onRequest', async (request) => {
+        const frameAncestors = await embedSecurity(request.log).getFrameAncestorsHeader({
+            hostname: networkUtils.getRequestHost(request),
+        })
+        frameAncestorsByRequest.set(request, frameAncestors)
+    })
     await app.register(cors, {
         origin: '*',
         exposedHeaders: ['*'],
@@ -212,7 +214,7 @@ async function setupBaseApp(): Promise<FastifyInstance> {
     app.addContentTypeParser(
         'application/vnd.surveymonkey.response.v1+json',
         { parseAs: 'string' },
-        app.getDefaultJsonParser('ignore', 'ignore'),
+        app.getDefaultJsonParser('error', 'ignore'),
     )
 
     // Forward the generated request id (req_<apId>) into the header the evlog plugin reads.
@@ -255,6 +257,8 @@ async function setupBaseApp(): Promise<FastifyInstance> {
 
     return app
 }
+
+const frameAncestorsByRequest = new WeakMap<FastifyRequest, string>()
 
 const STATIC_FILE_EXTENSIONS = new Set(['.js', '.css', '.map', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.woff', '.woff2', '.ttf', '.eot'])
 

@@ -69,7 +69,7 @@ export const appConnectionController: FastifyPluginCallbackZod = (app, _opts, do
         const { displayName, pieceName, status, cursor, limit, scope } = request.query
 
         const appConnections = await appConnectionService(request.log).list({
-            pieceName,
+            pieceNames: pieceName,
             displayName,
             status,
             scope,
@@ -104,6 +104,14 @@ export const appConnectionController: FastifyPluginCallbackZod = (app, _opts, do
         })
     })
 
+    app.post('/:id/revalidate', RevalidateAppConnectionRequest, async (request): Promise<AppConnectionWithoutSensitiveData> => {
+        return appConnectionService(request.log).revalidate({
+            id: request.params.id,
+            platformId: request.principal.platform.id,
+            projectId: request.projectId,
+        })
+    })
+
     app.get('/owners', ListAppConnectionOwnersRequest, async (request): Promise<SeekPage<AppConnectionOwners>> => {
         const owners = await appConnectionService(request.log).getOwners({
             projectId: request.projectId,
@@ -118,15 +126,11 @@ export const appConnectionController: FastifyPluginCallbackZod = (app, _opts, do
     )
 
     app.post('/replace', ReplaceAppConnectionsRequest, async (request, reply) => {
-        const { sourceAppConnectionId, targetAppConnectionId, deleteSourceConnection, applyToPublishedVersions } = request.body
         await appConnectionService(request.log).replace({
-            sourceAppConnectionId,
-            targetAppConnectionId,
+            ...request.body,
             projectId: request.projectId,
             platformId: request.principal.platform.id,
             userId: request.principal.id,
-            deleteSourceConnection,
-            applyToPublishedVersions,
         })
         await reply.status(StatusCodes.NO_CONTENT).send()
     })
@@ -224,7 +228,7 @@ const ReplaceAppConnectionsRequest = {
     config: {
         security: securityAccess.project(
             [PrincipalType.USER, PrincipalType.SERVICE],
-            Permission.WRITE_APP_CONNECTION,
+            Permission.REPLACE_APP_CONNECTION,
             {
                 type: ProjectResourceType.BODY,
             },
@@ -276,6 +280,30 @@ const GetAppConnectionRequest = {
         tags: ['app-connections'],
         security: [SERVICE_KEY_SECURITY_OPENAPI],
         description: 'Get an app connection by id',
+        params: z.object({
+            id: ApId,
+        }),
+        response: {
+            [StatusCodes.OK]: AppConnectionWithoutSensitiveData,
+        },
+    },
+}
+
+const RevalidateAppConnectionRequest = {
+    config: {
+        security: securityAccess.project(
+            [PrincipalType.USER, PrincipalType.SERVICE],
+            Permission.WRITE_APP_CONNECTION,
+            {
+                type: ProjectResourceType.TABLE,
+                tableName: AppConnectionEntity,
+            },
+        ),
+    },
+    schema: {
+        tags: ['app-connections'],
+        security: [SERVICE_KEY_SECURITY_OPENAPI],
+        description: 'Revalidate an app connection and refresh its runtime status',
         params: z.object({
             id: ApId,
         }),

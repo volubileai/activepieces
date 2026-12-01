@@ -104,6 +104,17 @@ describe('isolateProcess', () => {
             expect(mkdirMock).toHaveBeenCalledTimes(2)
         })
 
+        it('pre-creates the nested mountpoint for an action-run code mount', async () => {
+            const mounts: SandboxMount[] = [
+                { hostPath: '/host/codes/action-runs/plat-xyz_deadbeef', sandboxPath: '/root/codes/action-runs/plat-xyz_deadbeef', optional: true },
+            ]
+            await callCreate({ mounts, boxId: 4 })
+
+            expect(mkdirMock).toHaveBeenCalledWith('/var/local/lib/isolate/4/root/root/codes/action-runs/plat-xyz_deadbeef', { recursive: true })
+            const args: string[] = spawnMock.mock.calls[0][1]
+            expect(args).toContain('--dir=/root/codes/action-runs/plat-xyz_deadbeef=/host/codes/action-runs/plat-xyz_deadbeef:maybe')
+        })
+
         it('refuses to mkdir or spawn when a mount sandboxPath escapes /root/', async () => {
             const mounts: SandboxMount[] = [{ hostPath: '/host/evil', sandboxPath: '/root/../etc' }]
 
@@ -137,8 +148,29 @@ describe('isolateProcess', () => {
                 '--dir=/usr/src/node_modules/',
                 '--dir=proc=proc:fs',
                 '--dir=/dev=/dev:dev',
-                `--dir=/box=/var/local/lib/isolate/${boxId}/box:rw`,
+                `--dir=/box=/var/local/lib/isolate/${boxId}/box:rw:noexec`,
             ])
+        })
+
+        it('never mounts a directory that is both writable and executable', async () => {
+            await callCreate({
+                mounts: [
+                    { hostPath: '/host/cache/codes/fv', sandboxPath: '/root/codes/fv', optional: true },
+                    { hostPath: '/host/cache/codes/fv/.deno-cache', sandboxPath: '/root/codes/fv/.deno-cache', rw: true },
+                ],
+            })
+            const args: string[] = spawnMock.mock.calls[0][1]
+            const writableDirs = args.filter((arg) => arg.startsWith('--dir=') && arg.split(':').includes('rw'))
+            expect(writableDirs).toHaveLength(2)
+            for (const dir of writableDirs) {
+                expect(dir.split(':')).toContain('noexec')
+            }
+        })
+
+        it('raises the open-file limit off isolate\'s default of 64', async () => {
+            await callCreate()
+            const args: string[] = spawnMock.mock.calls[0][1]
+            expect(args).toContain('--open-files=1024')
         })
 
         it('never drops the /etc mount (binds to the bundled etcDir)', async () => {
@@ -171,6 +203,18 @@ describe('isolateProcess', () => {
             expect(args).toContain('--dir=/root/custom_pieces=/host/custom:maybe')
         })
 
+        it('mounts writable mounts as :rw:noexec, taking precedence over optional', async () => {
+            const mounts: SandboxMount[] = [
+                { hostPath: '/host/codes/fv-1/.deno-cache', sandboxPath: '/root/codes/fv-1/.deno-cache', rw: true },
+                { hostPath: '/host/codes/fv-2/.deno-cache', sandboxPath: '/root/codes/fv-2/.deno-cache', rw: true, optional: true },
+            ]
+            await callCreate({ mounts })
+
+            const args: string[] = spawnMock.mock.calls[0][1]
+            expect(args).toContain('--dir=/root/codes/fv-1/.deno-cache=/host/codes/fv-1/.deno-cache:rw:noexec')
+            expect(args).toContain('--dir=/root/codes/fv-2/.deno-cache=/host/codes/fv-2/.deno-cache:rw:noexec')
+        })
+
         it('emits exactly one --dir per mount, no duplicates', async () => {
             const mounts: SandboxMount[] = [
                 { hostPath: '/host/a', sandboxPath: '/root/a' },
@@ -198,10 +242,16 @@ describe('isolateProcess', () => {
         it('runs node with engine path at /root/common/<basename>', async () => {
             await callCreate({ enginePath: '/any/where/engine-main.js' })
             const args: string[] = spawnMock.mock.calls[0][1]
-            expect(args[args.length - 2]).toBe(process.execPath)
-            expect(args[args.length - 1]).toBe('/root/common/engine-main.js')
-            expect(args[args.length - 3]).toBe('--')
-            expect(args[args.length - 4]).toBe('--run')
+            const runIndex = args.indexOf('--run')
+            expect(args.slice(runIndex)).toEqual([
+                '--run',
+                '--',
+                process.execPath,
+                '--no-node-snapshot',
+                '--expose-gc',
+                '--max-old-space-size=256',
+                '/root/common/engine-main.js',
+            ])
         })
 
         it('spawns with shell: false', async () => {

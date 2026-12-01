@@ -1,15 +1,15 @@
 import { t } from 'i18next';
-import { ChevronDown, Volume2, VolumeOff } from 'lucide-react';
+import { Brain, ChevronDown, Volume2, VolumeOff } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { memo, useMemo, useState } from 'react';
 
+import { CopyButton } from '@/components/custom/clipboard/copy-button';
 import { Markdown } from '@/components/prompt-kit/markdown';
 import {
   Message,
   MessageAction,
   MessageActions,
 } from '@/components/prompt-kit/message';
-import { Source } from '@/components/prompt-kit/source';
 import { StreamingText } from '@/components/prompt-kit/streaming-text';
 import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible';
 import { ToolCallMeta } from '@/features/chat/lib/chat-store';
@@ -20,6 +20,7 @@ import {
   chatPartUtils,
 } from '@/features/chat/lib/chat-types';
 import { useTts } from '@/features/chat/lib/use-tts';
+import { MOTION } from '@/features/workspace/lib/chat-layout';
 import { cn } from '@/lib/utils';
 
 import {
@@ -29,8 +30,9 @@ import {
   OutcomeCardBlock,
 } from '../lib/message-blocks';
 import {
-  ConnectionPickerData,
   getTextFromParts,
+  isConnectionPickerData,
+  parseAnswerPairs,
   ProjectPickerData,
 } from '../lib/message-parsers';
 
@@ -38,24 +40,34 @@ import { ActionReceiptCard } from './action-receipt-card';
 import { ThinkingBlock } from './activity-accordion';
 import { BatchProgressCard } from './batch-progress-card';
 import { CardSkeleton } from './card-skeletons';
+import { ChatLine } from './chat-ui/chat-line';
 import { ConnectionPickerCard } from './connection-picker-card';
-import { CopyIconButton } from './copy-icon-button';
+import { ExpiredGateCard, hasExpiredGate } from './expired-gate-card';
+import { FeedbackButtons } from './feedback-buttons';
 import { FlowBuildCard } from './flow-build-card';
 import { GeneratedImageCard } from './generated-image-card';
+import { LiveReasoning } from './live-reasoning';
 import { McpReconnectCard, McpReconnectData } from './mcp-reconnect-card';
+import { MessageSources } from './message-sources';
 import { DocumentPreview } from './previews/document-preview';
 import { markdownPreviewComponents } from './previews/markdown-preview-components';
 import { previewUtils } from './previews/preview-utils';
 import { ProducedFileCard } from './produced-file-card';
 import { ProjectPickerCard } from './project-picker-card';
+import { ShowcaseCard } from './showcase-card/showcase-card';
+import { ShowcaseTileData } from './showcase-card/showcase-tile';
+import { SubagentGroup } from './subagent-card';
 import { ToolShimmerPills } from './tool-shimmer-pills';
 
 const PROSE_CLASSES = 'max-w-none break-words';
 
 const ACTION_BUTTON_CLASS =
-  'flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
+  'flex h-6 w-6 items-center justify-center rounded-md text-gray-11 transition-colors duration-(--dur-micro) ease-[ease] hover:bg-gray-3 hover:text-gray-12 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-gray-8';
 
 const EMPTY_BUILD_IDS: ReadonlySet<string> = new Set();
+const RISE_PX = 4;
+const SLIDE_PX = 8;
+const MIN_SHOWN_TOOL_MS = 1000;
 
 export const AssistantMessage = memo(function AssistantMessage({
   message,
@@ -64,6 +76,8 @@ export const AssistantMessage = memo(function AssistantMessage({
   onSendPrompt,
   claimedBuildIds = EMPTY_BUILD_IDS,
   isResumed = false,
+  conversationId,
+  messageIndex,
 }: {
   message: ChatUIMessage;
   isStreaming: boolean;
@@ -71,9 +85,12 @@ export const AssistantMessage = memo(function AssistantMessage({
   onSendPrompt?: (text: string) => void;
   claimedBuildIds?: ReadonlySet<string>;
   isResumed?: boolean;
+  conversationId?: string | null;
+  messageIndex: number;
 }) {
   const approveGate = useChatStoreContext((s) => s.approveGate);
   const toolCallMeta = useChatStoreContext((s) => s.toolCallMeta);
+  const reduced = useReducedMotion();
 
   const { blocks, hasContent, sources } = useMemo(
     () =>
@@ -93,6 +110,10 @@ export const AssistantMessage = memo(function AssistantMessage({
 
   const { isSpeaking, isSupported: isTtsSupported, speak, stop } = useTts();
   const [isAccordionOpen, setIsAccordionOpen] = useState(false);
+  const expired = useMemo(
+    () => !isStreaming && hasExpiredGate(message.parts),
+    [isStreaming, message.parts],
+  );
 
   const hasRenderedContent = blocks.some((b) => b.kind !== 'thinking');
   const hasThinkingContent = blocks.some((b) => b.kind === 'thinking');
@@ -101,19 +122,25 @@ export const AssistantMessage = memo(function AssistantMessage({
     !hasContent &&
     !hasRenderedContent &&
     !isStreaming &&
-    !hasThinkingContent
+    !hasThinkingContent &&
+    !expired
   ) {
     return null;
   }
 
   const isFromHistory = message.id.startsWith('hist-');
+  const feedbackRating = message.feedback?.rating;
 
   return (
     <motion.div
       className="py-3 group/msg"
-      initial={isFromHistory || isStreaming ? false : { opacity: 0, y: 10 }}
+      initial={
+        isFromHistory || isStreaming
+          ? false
+          : { opacity: 0, y: reduced ? 0 : RISE_PX }
+      }
       animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.3 }}
+      transition={{ duration: MOTION.base, ease: MOTION.easeOut }}
     >
       <Message>
         <div className="min-w-0 flex-1">
@@ -129,42 +156,19 @@ export const AssistantMessage = memo(function AssistantMessage({
             isResumed={isResumed}
           />
 
+          {expired && (
+            <ExpiredGateCard
+              onSendPrompt={isLastMessage ? onSendPrompt : undefined}
+            />
+          )}
+
           {!isStreaming && sources.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-2">
-              <motion.span
-                className="text-xs text-muted-foreground"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.2 }}
-              >
-                {t('Sources')}
-              </motion.span>
-              {sources.map((source, i) => {
-                if (!source.href && !source.title) return null;
-                return (
-                  <motion.span
-                    key={source.key}
-                    className="inline-flex"
-                    initial={{ opacity: 0, y: 4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.25, delay: 0.1 + i * 0.06 }}
-                  >
-                    {source.href ? (
-                      <Source href={source.href} title={source.title} />
-                    ) : (
-                      <span className="inline-flex items-center rounded-full border bg-muted/50 px-2.5 py-1 text-xs text-foreground/80">
-                        {source.title}
-                      </span>
-                    )}
-                  </motion.span>
-                );
-              })}
-            </div>
+            <MessageSources sources={sources} />
           )}
 
           <MessageActions
             className={cn(
-              'gap-1 transition-opacity',
+              'gap-1 pt-2 transition-opacity duration-(--dur-micro) ease-[ease]',
               isLastMessage
                 ? 'opacity-100'
                 : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100',
@@ -173,7 +177,13 @@ export const AssistantMessage = memo(function AssistantMessage({
             {hasContent && !isStreaming && (
               <>
                 <MessageAction tooltip={t('Copy')}>
-                  <CopyIconButton textToCopy={fullText} className="h-6 w-6" />
+                  <CopyButton
+                    value={fullText}
+                    variant="ghost"
+                    size="icon-xs"
+                    withoutTooltip
+                    className="h-6 w-6"
+                  />
                 </MessageAction>
                 {isTtsSupported && (
                   <MessageAction
@@ -184,7 +194,7 @@ export const AssistantMessage = memo(function AssistantMessage({
                       onClick={() => (isSpeaking ? stop() : speak(fullText))}
                       className={cn(
                         ACTION_BUTTON_CLASS,
-                        isSpeaking && 'text-foreground',
+                        isSpeaking && 'text-gray-12',
                       )}
                     >
                       {isSpeaking ? (
@@ -195,7 +205,22 @@ export const AssistantMessage = memo(function AssistantMessage({
                     </button>
                   </MessageAction>
                 )}
+                {conversationId && (
+                  <FeedbackButtons
+                    conversationId={conversationId}
+                    messageIndex={messageIndex}
+                    initialRating={feedbackRating}
+                  />
+                )}
               </>
+            )}
+            {!isStreaming && message.thinkingDurationMs !== undefined && (
+              <span className="ml-1 text-xs tabular-nums text-gray-11">
+                {formatTurnDuration({
+                  totalMs: message.thinkingDurationMs,
+                  toolMs: message.toolDurationMs,
+                })}
+              </span>
             )}
           </MessageActions>
         </div>
@@ -203,6 +228,40 @@ export const AssistantMessage = memo(function AssistantMessage({
     </motion.div>
   );
 });
+
+function formatTurnDuration({
+  totalMs,
+  toolMs,
+}: {
+  totalMs: number;
+  toolMs: number | undefined;
+}): string {
+  const duration = formatDuration(totalMs);
+  if (toolMs === undefined || toolMs < MIN_SHOWN_TOOL_MS) {
+    return t('Took {duration}', { duration });
+  }
+  return t('Took {duration} ({tools} in tools)', {
+    duration,
+    tools: formatDuration(toolMs),
+  });
+}
+
+function formatDuration(ms: number): string {
+  const totalSeconds = ms / 1000;
+  const rounded = Math.round(totalSeconds);
+  if (rounded < 60) {
+    return t('{seconds} sec', {
+      seconds:
+        totalSeconds < 10
+          ? (Math.round(totalSeconds * 10) / 10).toString()
+          : rounded.toString(),
+    });
+  }
+  return t('{minutes} min {seconds} sec', {
+    minutes: Math.floor(rounded / 60),
+    seconds: rounded % 60,
+  });
+}
 
 function MessageBlocks({
   blocks,
@@ -225,7 +284,6 @@ function MessageBlocks({
   setIsAccordionOpen: (open: boolean) => void;
   isResumed?: boolean;
 }) {
-  const prefersReducedMotion = useReducedMotion();
   const lastThinkingIdx = blocks.findLastIndex((b) => b.kind === 'thinking');
   const lastTextIdx = blocks.findLastIndex((b) => b.kind === 'text');
   const hasActiveDisplayCard = blocks.some(
@@ -262,9 +320,7 @@ function MessageBlocks({
               !hasSkeletonAfter &&
               !hasBuildAfter;
             const lastStep =
-              block.steps.length > 0
-                ? block.steps[block.steps.length - 1]
-                : null;
+              block.steps.findLast((step) => step.kind !== 'reasoning') ?? null;
             // Collapsed view = ONLY the last segment: the last thought and the
             // tools after it. Earlier segments live in the expanded accordion.
             // The thought lives in the first tool's `description`, so derive the
@@ -283,8 +339,11 @@ function MessageBlocks({
               lastThinkingStatus ??
               lastSegmentToolSteps[0]?.part.toolCallId ??
               'segment';
+            const isLive = isMessageStreaming && !isAccordionOpen;
+            const showLiveReasoning =
+              isLive && block.trailingReasoningText.length > 0;
             const showLiveGroup =
-              isMessageStreaming && !isAccordionOpen && Boolean(lastStep);
+              isLive && Boolean(lastStep) && !showLiveReasoning;
             return (
               <div
                 key={`thinking-${i}`}
@@ -292,15 +351,10 @@ function MessageBlocks({
               >
                 <ThinkingBlock
                   thinkingSteps={block.steps}
-                  reasoningText={block.reasoningText}
                   isStreaming={isMessageStreaming}
                   thinkingDurationMs={
                     i === lastThinkingIdx
-                      ? (
-                          message as ChatUIMessage & {
-                            thinkingDurationMs?: number;
-                          }
-                        ).thinkingDurationMs
+                      ? message.thinkingDurationMs
                       : undefined
                   }
                   onOpenChange={setIsAccordionOpen}
@@ -309,27 +363,35 @@ function MessageBlocks({
                   {showLiveGroup && (
                     <motion.div
                       key={segmentKey}
-                      initial={{ height: 0, opacity: 0 }}
-                      animate={{ height: 'auto', opacity: 1 }}
-                      exit={{ height: 0, opacity: 0 }}
-                      transition={
-                        prefersReducedMotion
-                          ? { duration: 0.12 }
-                          : {
-                              height: {
-                                duration: 0.3,
-                                ease: [0.32, 0.72, 0, 1],
-                              },
-                              opacity: { duration: 0.2, ease: 'easeOut' },
-                            }
-                      }
-                      style={{ overflow: 'hidden' }}
+                      initial={{ opacity: 0 }}
+                      animate={{
+                        opacity: 1,
+                        transition: {
+                          duration: MOTION.base,
+                          ease: MOTION.easeOut,
+                        },
+                      }}
+                      exit={{
+                        opacity: 0,
+                        transition: {
+                          duration: MOTION.fast,
+                          ease: MOTION.easeOut,
+                        },
+                      }}
                     >
                       <ToolShimmerPills
                         toolSteps={lastSegmentToolSteps}
                         lastThinkingStatus={lastThinkingStatus}
                       />
                     </motion.div>
+                  )}
+                </AnimatePresence>
+                <AnimatePresence initial={false}>
+                  {showLiveReasoning && (
+                    <LiveReasoning
+                      key="live-reasoning"
+                      text={block.trailingReasoningText}
+                    />
                   )}
                 </AnimatePresence>
               </div>
@@ -373,17 +435,37 @@ function MessageBlocks({
                     part={block.part}
                     onResolve={approveGate}
                     isInteractive={false}
+                    onSendPrompt={onSendPrompt}
                   />
                 </div>
               );
             }
             return null;
           }
+          case 'tasks':
+            return (
+              <SubagentGroup
+                key={`tasks-${block.tasks[0]?.toolCallId ?? i}`}
+                tasks={block.tasks}
+                toolCallMeta={toolCallMeta}
+                isStreaming={isStreaming}
+              />
+            );
           case 'batch-progress':
             return (
               <div key={`batch-${i}`} className="py-2">
                 <BatchProgressCard progress={block.data} />
               </div>
+            );
+          case 'memory-saved':
+            return (
+              <ChatLine
+                key={`memory-${i}`}
+                tone="muted"
+                icon={<Brain className="size-4 text-gray-9" />}
+              >
+                {t('Memory updated · {memory}', { memory: block.memory })}
+              </ChatLine>
             );
           case 'action-receipt':
           case 'image':
@@ -499,12 +581,12 @@ function CardGroup({
         <button
           type="button"
           onClick={() => setOpen(!open)}
-          className="flex w-full items-center gap-1.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground"
+          className="flex w-full items-center gap-1.5 text-left text-sm text-gray-11 transition-colors duration-(--dur-micro) ease-[ease] hover:text-gray-12"
         >
           <span>{t('chatOutcomeCount', { count: cards.length })}</span>
           <ChevronDown
             className={cn(
-              'size-3.5 shrink-0 opacity-50 transition-transform duration-300',
+              'size-3.5 shrink-0 opacity-50 transition-transform duration-(--dur-base) ease-(--ease-ap-out) motion-reduce:transition-none',
               open && 'rotate-180',
             )}
           />
@@ -529,24 +611,29 @@ function DisplayToolCard({
   part,
   onResolve,
   isInteractive,
+  onSendPrompt,
 }: {
   part: AnyToolPart;
   onResolve: (gateId: string, payload?: Record<string, unknown>) => void;
   isInteractive: boolean;
+  onSendPrompt?: (text: string) => void;
 }) {
   if (!chatPartUtils.isReady(part)) return null;
   const data = part.input as Record<string, unknown>;
   const toolName = chatPartUtils.getToolPartName(part);
   const parsedOutput = chatPartUtils.parseToolOutput(part);
+  if (parsedOutput.state === 'error') return null;
   const toolOutput =
     parsedOutput.state === 'success'
       ? (parsedOutput.data as Record<string, unknown>)
       : undefined;
   const toolCallId = chatPartUtils.getToolCallId(part);
+  if (toolOutput?.['notShown'] === true) return null;
 
   switch (toolName) {
     case 'ap_show_connection_required':
     case 'ap_show_connection_picker': {
+      if (!isConnectionPickerData(data)) return null;
       if (!isInteractive && toolOutput?.['dismissed'] === true) return null;
       const selectedLabel =
         typeof toolOutput?.['label'] === 'string'
@@ -554,7 +641,7 @@ function DisplayToolCard({
           : undefined;
       return (
         <ConnectionPickerCard
-          picker={data as unknown as ConnectionPickerData}
+          picker={data}
           onResolve={(payload) => onResolve(toolCallId, payload)}
           isInteractive={isInteractive}
           selectedConnectionLabel={selectedLabel}
@@ -585,6 +672,26 @@ function DisplayToolCard({
         />
       );
     }
+    case 'ap_show_showcase': {
+      return (
+        <ShowcaseCard
+          content={{
+            headline:
+              typeof data['headline'] === 'string' ? data['headline'] : '',
+            ...(typeof data['subhead'] === 'string'
+              ? { subhead: data['subhead'] }
+              : {}),
+            ...(data['layout'] === 'grid' || data['layout'] === 'list'
+              ? { layout: data['layout'] }
+              : {}),
+            tiles: Array.isArray(data['tiles'])
+              ? (data['tiles'] as ShowcaseTileData[])
+              : [],
+          }}
+          {...(onSendPrompt ? { onSendPrompt } : {})}
+        />
+      );
+    }
     case 'ap_show_questions': {
       const answersText =
         typeof toolOutput?.['answers'] === 'string'
@@ -600,16 +707,17 @@ function DisplayToolCard({
 
 function AnsweredQuestionsCard({ answersText }: { answersText: string }) {
   const pairs = useMemo(() => parseAnswerPairs(answersText), [answersText]);
+  const reduced = useReducedMotion();
   if (pairs.length === 0) return null;
 
   return (
     <motion.div
       className="flex justify-end my-2"
-      initial={{ opacity: 0, x: 16 }}
+      initial={{ opacity: 0, x: reduced ? 0 : SLIDE_PX }}
       animate={{ opacity: 1, x: 0 }}
-      transition={{ duration: 0.25 }}
+      transition={{ duration: MOTION.move, ease: MOTION.easeOut }}
     >
-      <div className="max-w-[80%] bg-muted rounded-2xl rounded-br-md px-4 py-3 space-y-3">
+      <div className="max-w-[80%] bg-gray-3 rounded-xl rounded-br-md px-4 py-3 space-y-3">
         {pairs.map((pair, i) => (
           <div key={i} className="space-y-0.5">
             <p className="text-sm font-semibold">
@@ -626,18 +734,4 @@ function AnsweredQuestionsCard({ answersText }: { answersText: string }) {
       </div>
     </motion.div>
   );
-}
-
-function parseAnswerPairs(
-  text: string,
-): Array<{ question: string; answer: string }> {
-  return text
-    .split('\n')
-    .filter((line) => line.startsWith('- **'))
-    .map((line) => {
-      const match = line.match(/^- \*\*(.+?)\*\*\s*(.*)$/);
-      if (!match) return null;
-      return { question: match[1], answer: match[2] };
-    })
-    .filter((p): p is { question: string; answer: string } => p !== null);
 }

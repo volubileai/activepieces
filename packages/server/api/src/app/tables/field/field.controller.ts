@@ -1,10 +1,11 @@
 import { Permission } from '@activepieces/core-utils'
-import { CreateFieldRequest, Field, ListFieldsRequestQuery, PrincipalType, UpdateFieldRequest } from '@activepieces/shared'
+import { CreateFieldRequest, Field, ListFieldsRequestQuery, PrincipalType, ReorderFieldsRequest, UpdateFieldRequest } from '@activepieces/shared'
 import { FastifyPluginAsyncZod } from 'fastify-type-provider-zod'
 import { StatusCodes } from 'http-status-codes'
 import { z } from 'zod'
 import { EntitySourceType, ProjectResourceType } from '../../core/security/authorization/common'
 import { securityAccess } from '../../core/security/authorization/fastify-security'
+import { editorSession } from '../../flows/flow/editor-session'
 import { TableEntity } from '../table/table.entity'
 import { FieldEntity } from './field.entity'
 import { fieldService } from './field.service'
@@ -12,7 +13,7 @@ import { fieldService } from './field.service'
 export const fieldController: FastifyPluginAsyncZod = async (fastify) => {
 
     fastify.post('/', CreateRequest, async (request, reply) => {
-        const response = await fieldService.create({ request: request.body, projectId: request.projectId })
+        const response = await fieldService.create({ request: request.body, projectId: request.projectId, editorSessionId: editorSession.idFromRequest(request) })
         await reply.status(StatusCodes.CREATED).send(response)
     },
     )
@@ -37,6 +38,17 @@ export const fieldController: FastifyPluginAsyncZod = async (fastify) => {
         return fieldService.delete({
             id: request.params.id,
             projectId: request.projectId,
+            editorSessionId: editorSession.idFromRequest(request),
+        })
+    },
+    )
+
+    fastify.post('/reorder', ReorderRequest, async (request) => {
+        return fieldService.reorder({
+            projectId: request.projectId,
+            tableId: request.body.tableId,
+            fieldIds: request.body.fieldIds,
+            editorSessionId: editorSession.idFromRequest(request),
         })
     },
     )
@@ -46,6 +58,7 @@ export const fieldController: FastifyPluginAsyncZod = async (fastify) => {
             id: request.params.id,
             projectId: request.projectId,
             request: request.body,
+            editorSessionId: editorSession.idFromRequest(request),
         })
     },
     )
@@ -127,5 +140,22 @@ const UpdateRequest = {
             id: z.string(),
         }),
         body: UpdateFieldRequest,
+    },
+}
+
+const ReorderRequest = {
+    config: {
+        security: securityAccess.project([PrincipalType.USER, PrincipalType.ENGINE, PrincipalType.SERVICE], Permission.WRITE_TABLE, {
+            type: ProjectResourceType.TABLE,
+            tableName: TableEntity,
+            entitySourceType: EntitySourceType.BODY,
+            lookup: {
+                paramKey: 'tableId',
+                entityField: 'id',
+            },
+        }),
+    },
+    schema: {
+        body: ReorderFieldsRequest,
     },
 }
